@@ -57,6 +57,8 @@ public final class NativeSqliteProcess {
     }
 
     private static void override(Path directory, String mode) throws Exception {
+        boolean testHelper = mode.startsWith("helper-");
+        if (testHelper) mode = mode.substring("helper-".length());
         Path caseDirectory = Files.createDirectory(directory.resolve(mode));
         Path customDirectory = Files.createDirectory(caseDirectory.resolve("custom-native"));
         String standardName = System.mapLibraryName("sqlitejdbc");
@@ -90,10 +92,36 @@ public final class NativeSqliteProcess {
             }
             if (!mode.equals("path-only")) System.setProperty("org.sqlite.lib.name", nativeName);
             Path libraries = caseDirectory.resolve("plugin-libraries");
-            try (URLClassLoader isolated = new URLClassLoader(new URL[] { code, driver, logging },
+            Path helperClasses = caseDirectory.resolve("test-classes");
+            if (testHelper) {
+                String helperResource = "com/bencodez/votingplugin/tests/neoforge/NeoForgeRuntimeAccess.class";
+                Path helperClass = helperClasses.resolve(helperResource);
+                Files.createDirectories(helperClass.getParent());
+                try (InputStream bytes = NativeSqliteProcess.class.getClassLoader().getResourceAsStream(helperResource)) {
+                    assertNotNull(bytes);
+                    Files.copy(bytes, helperClass);
+                }
+            }
+            java.util.List<URL> classpath = new java.util.ArrayList<>();
+            classpath.add(helperClasses.toUri().toURL());
+            classpath.addAll(java.util.List.of(code, driver, logging));
+            if (testHelper) {
+                for (String entry : System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"))
+                        .split(java.io.File.pathSeparator)) classpath.add(Path.of(entry).toUri().toURL());
+            }
+            try (URLClassLoader isolated = new URLClassLoader(classpath.toArray(URL[]::new),
                     ClassLoader.getPlatformClassLoader())) {
                 Class<?> preparation = Class.forName(SqliteNativeLibrary.class.getName(), true, isolated);
-                preparation.getMethod("ensureAvailable", Path.class).invoke(null, libraries);
+                if (testHelper) {
+                    Path helperNatives = caseDirectory.resolve("unit-test-native-libraries");
+                    assertFalse(Files.exists(helperNatives));
+                    Class<?> helper = Class.forName("com.bencodez.votingplugin.tests.neoforge.NeoForgeRuntimeAccess", true, isolated);
+                    helper.getMethod("prepareNativeForTestFork").invoke(null);
+                    helper.getMethod("prepareNativeForTestFork").invoke(null);
+                    assertEquals(Long.toString(ProcessHandle.current().pid()), Files.readString(helperNatives.resolve("owner.pid")));
+                    assertFalse(Files.exists(helperNatives.resolve("sqlite-native")),
+                            "configured native overrides must not trigger extraction");
+                } else preparation.getMethod("ensureAvailable", Path.class).invoke(null, libraries);
                 java.sql.Driver jdbc = (java.sql.Driver) Class.forName("org.sqlite.JDBC", true, isolated)
                         .getConstructor().newInstance();
                 try (var connection = jdbc.connect("jdbc:sqlite::memory:", new java.util.Properties());

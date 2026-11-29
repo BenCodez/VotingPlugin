@@ -88,7 +88,8 @@ class SqliteNativeLibraryTest {
 
     @TestFactory
     Stream<DynamicTest> preservesExplicitNativeSelectionAcrossOverrideModes() {
-        return Stream.of("path-only", "name-only", "both", "standard-name").map(mode ->
+        return Stream.of("path-only", "name-only", "both", "standard-name",
+                        "helper-path-only", "helper-name-only", "helper-both").map(mode ->
                 DynamicTest.dynamicTest(mode, () -> NativeSqliteProcess.run(mode, directory.resolve(mode), null)));
     }
 

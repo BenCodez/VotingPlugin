@@ -28,6 +28,7 @@ public final class NeoForgeRuntimeAccess {
     public static synchronized void prepareNativeForTestFork() throws IOException {
         if (!nativePrepared) {
             com.bencodez.votingplugin.util.SqliteNativeLibrary.ensureAvailable(nativeDirectory());
+            Files.createDirectories(nativeDirectory());
             Files.writeString(nativeDirectory().resolve("owner.pid"), Long.toString(ProcessHandle.current().pid()));
             nativePrepared = true;
         }
