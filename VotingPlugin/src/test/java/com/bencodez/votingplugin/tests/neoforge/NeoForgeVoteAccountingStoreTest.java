@@ -24,7 +24,6 @@ import com.bencodez.simpleapi.sql.data.DataValueString;
 import com.bencodez.votingplugin.core.vote.SharedVoteIdentity;
 import com.bencodez.votingplugin.core.vote.SharedVoteInput;
 import com.bencodez.votingplugin.core.vote.SharedVotePolicy;
-import com.bencodez.votingplugin.util.SqliteNativeLibrary;
 
 class NeoForgeVoteAccountingStoreTest {
     @TempDir Path directory;
@@ -32,6 +31,9 @@ class NeoForgeVoteAccountingStoreTest {
     @Test
     void migratesBootstrapTableAndPersistsSharedAccountingAcrossRestart() throws Exception {
         createBootstrapOnlyTable();
+        assertFalse(Files.exists(directory.resolve("libraries")),
+                "bootstrap preparation must not load a native inside the per-test directory");
+        assertTrue(Files.isDirectory(NeoForgeRuntimeAccess.nativeDirectory().resolve("sqlite-native")));
         writeConfiguration(3, 5);
 
         UUID playerId = UUID.randomUUID();
@@ -157,7 +159,7 @@ class NeoForgeVoteAccountingStoreTest {
 
     private void createBootstrapOnlyTable() throws Exception {
         Files.createDirectories(directory);
-        SqliteNativeLibrary.ensureAvailable(directory.resolve("libraries"));
+        NeoForgeRuntimeAccess.prepareNativeForTestFork();
         Class.forName("org.sqlite.JDBC");
         try (var connection = DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("VotingPlugin.db"));
                 var statement = connection.createStatement()) {

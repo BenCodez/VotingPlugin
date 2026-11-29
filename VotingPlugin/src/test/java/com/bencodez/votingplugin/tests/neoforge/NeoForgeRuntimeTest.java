@@ -50,6 +50,17 @@ class NeoForgeRuntimeTest {
     }
 
     @Test
+    void unitForkNativeIsOutsidePerTestStorage() throws IOException {
+        try (NeoForgeRuntime runtime = NeoForgeRuntimeAccess.start(directory)) {
+            Path natives = NeoForgeRuntimeAccess.nativeDirectory();
+            assertFalse(natives.startsWith(directory));
+            assertTrue(Files.isDirectory(natives.resolve("sqlite-native")));
+            assertEquals(Long.toString(ProcessHandle.current().pid()), Files.readString(natives.resolve("owner.pid")));
+            assertTrue(runtime.storage().isOpen());
+        }
+    }
+
+    @Test
     void rejectsUnsupportedStorageWithoutStartingSqlite() throws IOException {
         Files.writeString(directory.resolve("Config.yml"), "DataStorage: MYSQL\n");
         IOException failure = assertThrows(IOException.class, () -> NeoForgeRuntimeAccess.start(directory));

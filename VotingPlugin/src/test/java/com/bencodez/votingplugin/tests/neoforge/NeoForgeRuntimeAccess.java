@@ -5,6 +5,7 @@ import com.bencodez.votingplugin.neoforge.*;
 import com.bencodez.votingplugin.neoforge.NeoForgeRuntime.*;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.file.Files;
 import java.time.Clock;
 
 /** Typed test-only access to package-private NeoForgeRuntime seams. */
@@ -12,8 +13,28 @@ import java.time.Clock;
 public final class NeoForgeRuntimeAccess {
     public static final String USER_TABLE_NAME = (String) ReflectiveAccess.field("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", "USER_TABLE_NAME");
     private NeoForgeRuntimeAccess() { }
-    public static NeoForgeRuntime start(Path directory) throws IOException { return (NeoForgeRuntime) ReflectiveAccess.call("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", null, "start", new String[]{"Path"}, new Object[]{directory}); }
-    public static NeoForgeRuntime start(Path directory, Clock clock) throws IOException { return (NeoForgeRuntime) ReflectiveAccess.call("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", null, "start", new String[]{"Path", "Clock"}, new Object[]{directory, clock}); }
-    public static NeoForgeRuntime start(Path directory, Object server) throws IOException { return (NeoForgeRuntime) ReflectiveAccess.call("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", null, "start", new String[]{"Path", "Object"}, new Object[]{directory, server}); }
+    private static boolean nativePrepared;
+
+    /** Build-owned storage survives per-test TempDir cleanup while this fork owns the native. */
+    public static Path nativeDirectory() throws IOException {
+        try {
+            return Path.of(NeoForgeRuntimeAccess.class.getProtectionDomain().getCodeSource().getLocation().toURI())
+                    .getParent().resolve("unit-test-native-libraries");
+        } catch (java.net.URISyntaxException failure) {
+            throw new IOException("Unable to resolve test native directory", failure);
+        }
+    }
+
+    public static synchronized void prepareNativeForTestFork() throws IOException {
+        if (!nativePrepared) {
+            com.bencodez.votingplugin.util.SqliteNativeLibrary.ensureAvailable(nativeDirectory());
+            Files.writeString(nativeDirectory().resolve("owner.pid"), Long.toString(ProcessHandle.current().pid()));
+            nativePrepared = true;
+        }
+    }
+
+    public static NeoForgeRuntime start(Path directory) throws IOException { prepareNativeForTestFork(); return (NeoForgeRuntime) ReflectiveAccess.call("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", null, "start", new String[]{"Path"}, new Object[]{directory}); }
+    public static NeoForgeRuntime start(Path directory, Clock clock) throws IOException { prepareNativeForTestFork(); return (NeoForgeRuntime) ReflectiveAccess.call("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", null, "start", new String[]{"Path", "Clock"}, new Object[]{directory, clock}); }
+    public static NeoForgeRuntime start(Path directory, Object server) throws IOException { prepareNativeForTestFork(); return (NeoForgeRuntime) ReflectiveAccess.call("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", null, "start", new String[]{"Path", "Object"}, new Object[]{directory, server}); }
     public static RuntimeException closeAll(Runnable... steps) { return (RuntimeException) ReflectiveAccess.call("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", null, "closeAll", new String[]{"Runnable[]"}, new Object[]{steps}); }
 }

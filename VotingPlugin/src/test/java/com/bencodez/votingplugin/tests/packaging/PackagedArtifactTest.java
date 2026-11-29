@@ -130,6 +130,21 @@ public class PackagedArtifactTest {
     }
 
     @Test
+    void unitForkNativeFilesCanBeDeletedAfterThatJvmExits() throws Exception {
+        // This execution runs after the separate unit-test Surefire fork has exited.
+        Path natives = com.bencodez.votingplugin.tests.neoforge.NeoForgeRuntimeAccess.nativeDirectory();
+        if (Files.exists(natives)) {
+            long ownerPid = Long.parseLong(Files.readString(natives.resolve("owner.pid")));
+            assertFalse(ProcessHandle.of(ownerPid).map(ProcessHandle::isAlive).orElse(false),
+                    "the unit-test JVM must exit before native cleanup");
+            try (var paths = Files.walk(natives)) {
+                for (Path path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
+            }
+        }
+        assertFalse(Files.exists(natives), "unit-fork native files must be unlocked after process exit");
+    }
+
+    @Test
     void artifactSizeTargetWarnsWithoutRejectingOversizedArtifacts() {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         try (PrintStream report = new PrintStream(output, true, StandardCharsets.UTF_8)) {
