@@ -54,7 +54,10 @@ class NeoForgeRuntimeTest {
         try (NeoForgeRuntime runtime = NeoForgeRuntimeAccess.start(directory)) {
             Path natives = NeoForgeRuntimeAccess.nativeDirectory();
             assertFalse(natives.startsWith(directory));
-            assertTrue(Files.isDirectory(natives.resolve("sqlite-native")));
+            assertTrue(Files.isDirectory(natives));
+            if (!NeoForgeRuntimeAccess.usesConfiguredNative()) {
+                assertTrue(Files.isDirectory(natives.resolve("sqlite-native")));
+            }
             assertEquals(Long.toString(ProcessHandle.current().pid()), Files.readString(natives.resolve("owner.pid")));
             assertTrue(runtime.storage().isOpen());
         }

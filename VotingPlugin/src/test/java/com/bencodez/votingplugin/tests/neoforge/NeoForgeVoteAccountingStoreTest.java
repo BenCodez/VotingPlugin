@@ -33,7 +33,10 @@ class NeoForgeVoteAccountingStoreTest {
         createBootstrapOnlyTable();
         assertFalse(Files.exists(directory.resolve("libraries")),
                 "bootstrap preparation must not load a native inside the per-test directory");
-        assertTrue(Files.isDirectory(NeoForgeRuntimeAccess.nativeDirectory().resolve("sqlite-native")));
+        assertTrue(Files.isRegularFile(NeoForgeRuntimeAccess.nativeDirectory().resolve("owner.pid")));
+        if (!NeoForgeRuntimeAccess.usesConfiguredNative()) {
+            assertTrue(Files.isDirectory(NeoForgeRuntimeAccess.nativeDirectory().resolve("sqlite-native")));
+        }
         writeConfiguration(3, 5);
 
         UUID playerId = UUID.randomUUID();

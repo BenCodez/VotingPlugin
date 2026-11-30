@@ -25,6 +25,13 @@ public final class NeoForgeRuntimeAccess {
         }
     }
 
+    /** Explicit selections are loaded in place rather than extracted into test-owned storage. */
+    public static boolean usesConfiguredNative() {
+        String name = System.getProperty("org.sqlite.lib.name");
+        return System.getProperty("org.sqlite.lib.path") != null
+                || (name != null && !name.equals(System.mapLibraryName("sqlitejdbc")));
+    }
+
     public static synchronized void prepareNativeForTestFork() throws IOException {
         if (!nativePrepared) {
             com.bencodez.votingplugin.util.SqliteNativeLibrary.ensureAvailable(nativeDirectory());
