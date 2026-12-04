@@ -2362,7 +2362,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 				beforeRewardEffects.run();
 				throw new IllegalStateException("Earlier offline-vote rewards require reconciliation for " + uuid);
 			}
-			ArrayList<String> offlineVotes = getOfflineVotes();
+			ArrayList<String> offlineVotes = new ArrayList<>(getOfflineVotes());
 			if (offlineVotes.isEmpty()) {
 				confirmed.complete(null);
 				return confirmed;
@@ -2373,7 +2373,8 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 			CompletionStage<Void> rewards = plugin.getRewardHandler().giveRewardAsync(this,
 					plugin.getSpecialRewardsConfig().getData(),
 					plugin.getSpecialRewardsConfig().getAnySiteRewardsPath(),
-					new RewardOptions().setOnline(false));
+					new RewardOptions().setOnline(false)
+							.addPlaceholder("votes", Integer.toString(offlineVotes.size())));
 			if (rewards == null) throw new IllegalStateException("Missing offline reward completion");
 			for (String name : offlineVotes) {
 				VoteSite site = plugin.getVoteSiteManager().resolveVoteSite(name, true);
@@ -2676,7 +2677,8 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 */
 	public void sendVoteEffects(boolean online) {
 		plugin.getRewardHandler().giveReward(this, plugin.getSpecialRewardsConfig().getData(),
-				plugin.getSpecialRewardsConfig().getAnySiteRewardsPath(), new RewardOptions().setOnline(online));
+				plugin.getSpecialRewardsConfig().getAnySiteRewardsPath(),
+				new RewardOptions().setOnline(online).addPlaceholder("votes", "1"));
 	}
 
 	/**
