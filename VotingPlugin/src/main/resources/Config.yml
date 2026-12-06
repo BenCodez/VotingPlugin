@@ -107,7 +107,8 @@
 # NOTE:
 # If your server does not already provide these drivers, you can install this jar:
 # https://bencodez.com/job/MySQLDriver/
-# It bundles MySQL, MariaDB, and PostgreSQL drivers together.
+# It supplies MySQL, MariaDB, PostgreSQL and (in SQLite-capable provider versions) SQLite JDBC.
+# Bukkit normally supplies SQLite; only install a compatible provider if needed.
 #
 # Only install the driver jar if your platform does not already include one.
 DataStorage: SQLITE
