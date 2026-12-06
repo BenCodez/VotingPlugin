@@ -30,6 +30,12 @@ public class VoteParty implements Listener {
 	private final VotePartyState state;
 	private final VotePartyRewardHandler rewardHandler;
 
+	private final ThreadLocal<Boolean> onStorageWorker = ThreadLocal.withInitial(() -> false);
+	private long generation;
+	private final java.util.List<String> contributions = new ArrayList<>();
+	private java.util.List<String> historicalVoters;
+	private Preparation preparation;
+
 	/**
 	 * Constructs a new VoteParty.
 	 *
@@ -47,8 +53,10 @@ public class VoteParty implements Listener {
 	 * @param user the voting plugin user
 	 */
 	public void addTotal(VotingPluginUser user) {
+		if (queueShared(() -> addTotal(user))) return;
 		setTotalVotes(getTotalVotes() + 1);
 		user.setVotePartyVotes(user.getVotePartyVotes() + 1);
+		synchronized (this) { if (preparation != null || !contributions.isEmpty()) contributions.add(user.getUUID()); }
 		plugin.getPlaceholders().onVotePartyUpdate();
 	}
 
@@ -58,11 +66,13 @@ public class VoteParty implements Listener {
 	 * @param user the user
 	 */
 	public void addVotePlayer(VotingPluginUser user) {
+		if (queueShared(() -> addVotePlayer(user))) return;
 		String uuid = user.getUUID();
 		List<String> voted = getVotedUsers();
 		if (!voted.contains(uuid)) {
 			voted.add(uuid);
 			setVotedUsers(voted);
+			if (preparation == null && contributions.isEmpty()) historicalVoters = new ArrayList<>(voted);
 		}
 	}
 
@@ -73,6 +83,8 @@ public class VoteParty implements Listener {
 	 * @param forceBungee whether to force Bungee processing
 	 */
 	public void check(VotingPluginUser user, boolean forceBungee) {
+		if (queueShared(() -> check(user, forceBungee))) return;
+		if (sharedManager() != null) { beginPreparation(true, forceBungee); return; }
 		if (getTotalVotes() < getVotesRequired()) {
 			plugin.extraDebug("Not enough votes for vote party: " + getTotalVotes() + " / " + getVotesRequired());
 			return;
@@ -243,6 +255,8 @@ public class VoteParty implements Listener {
 	 * @param forceBungee whether to force Bungee processing
 	 */
 	public void giveRewards(VotingPluginUser orgUser, boolean forceBungee) {
+		if (queueShared(() -> giveRewards(orgUser, forceBungee))) return;
+		if (sharedManager() != null) { beginPreparation(false, forceBungee); return; }
 		rewardHandler.giveRewards(orgUser, forceBungee);
 		// Clear this party's recipient list immediately, as before. Delaying it
 		// would risk wiping voters recorded for the next party.
@@ -316,6 +330,7 @@ public class VoteParty implements Listener {
 	 * Registers this class as an event listener.
 	 */
 	public void register() {
+		invalidatePreparation();
 		plugin.getServer().getPluginManager().registerEvents(this, plugin);
 	}
 
@@ -325,6 +340,7 @@ public class VoteParty implements Listener {
 	 * @param override whether to override total votes to zero
 	 */
 	public void reset(boolean override) {
+		invalidatePreparation();
 		if (override) {
 			setTotalVotes(0);
 		}
@@ -336,6 +352,7 @@ public class VoteParty implements Listener {
 	 * Resets the vote party count for all users.
 	 */
 	public void resetVotePartyCount() {
+		if (queueShared(this::resetVotePartyCount)) return;
 		state.resetUserCounts();
 	}
 
@@ -345,6 +362,7 @@ public class VoteParty implements Listener {
 	 * @param value the new total votes
 	 */
 	public void setTotalVotes(int value) {
+		if (!onStorageWorker.get()) invalidatePreparation();
 		state.setTotalVotes(value);
 	}
 
@@ -354,6 +372,7 @@ public class VoteParty implements Listener {
 	 * @param value the new voted users
 	 */
 	public void setVotedUsers(List<String> value) {
+		if (!onStorageWorker.get()) invalidatePreparation();
 		state.setVotedUsers(value);
 	}
 
@@ -364,7 +383,7 @@ public class VoteParty implements Listener {
 	 * @param realVote    whether this is a real vote
 	 * @param forceBungee whether to force Bungee processing
 	 */
-	public synchronized void vote(VotingPluginUser user, boolean realVote, boolean forceBungee) {
+	public void vote(VotingPluginUser user, boolean realVote, boolean forceBungee) {
 		vote(user, realVote, forceBungee, user.isOnline());
 	}
 
@@ -379,8 +398,14 @@ public class VoteParty implements Listener {
 	 * @param forceBungee      whether to force Bungee processing
 	 * @param onlineAtVoteTime whether the player was online when the vote occurred
 	 */
-	public synchronized void vote(VotingPluginUser user, boolean realVote, boolean forceBungee,
+	public void vote(VotingPluginUser user, boolean realVote, boolean forceBungee,
 			boolean onlineAtVoteTime) {
+		if (queueShared(() -> vote(user, realVote, forceBungee, onlineAtVoteTime))) return;
+		if (sharedManager() != null) applyVote(user, realVote, forceBungee, onlineAtVoteTime);
+		else synchronized (this) { applyVote(user, realVote, forceBungee, onlineAtVoteTime); }
+	}
+
+	private void applyVote(VotingPluginUser user, boolean realVote, boolean forceBungee, boolean onlineAtVoteTime) {
 		if (plugin.getSpecialRewardsConfig().isVotePartyEnabled()) {
 			if (plugin.getSpecialRewardsConfig().isVotePartyCountFakeVotes() || realVote) {
 				if (plugin.getSpecialRewardsConfig().isVotePartyCountOfflineVotes() || onlineAtVoteTime) {
@@ -392,4 +417,148 @@ public class VoteParty implements Listener {
 			}
 		}
 	}
+	private com.bencodez.advancedcore.api.user.usercache.UserDataManager sharedManager() {
+		var manager = plugin.getUserManager().getDataManager();
+		var owner = manager == null ? null : manager.sharedNativeUserStorageOwner();
+		return manager != null && manager.hasSharedSqlBackend() && owner != null && owner.mysql() != null ? manager : null;
+	}
+
+	/** Only shared VoteParty work is serialized; legacy setters keep their synchronous contract. */
+	private boolean queueShared(Runnable work) {
+		var manager = sharedManager();
+		if (manager == null || onStorageWorker.get()) return false;
+		runOnStorageWorker(manager, work);
+		return true;
+	}
+
+	private void runOnStorageWorker(com.bencodez.advancedcore.api.user.usercache.UserDataManager manager, Runnable work) {
+		manager.getTimer().execute(() -> {
+			onStorageWorker.set(true);
+			try { work.run(); } finally { onStorageWorker.remove(); }
+		});
+	}
+
+	private synchronized void invalidatePreparation() { generation++; preparation = null; contributions.clear(); historicalVoters = null; }
+
+	private static final class Preparation {
+		final long generation;
+		final int required, minimum, increase, cut;
+		final boolean automatic, reset, all, onlineOnly, force, firstToday;
+		final java.util.List<String> voters;
+		final com.bencodez.advancedcore.AdvancedCorePlugin.UserStorageOwner owner;
+		Preparation(VoteParty party, boolean automatic, boolean force) {
+			var config = party.plugin.getSpecialRewardsConfig();
+			generation = party.generation; required = party.getVotesRequired();
+			minimum = config.getVotePartyUserVotesRequired(); increase = config.getVotePartyIncreaseVotesRequired();
+			this.automatic = automatic; reset = config.isVotePartyResetCount();
+			all = config.isVotePartyGiveAllPlayers(); onlineOnly = config.isVotePartyGiveOnlinePlayersOnly();
+			this.force = force; firstToday = !party.plugin.getServerData().isLastVotePartySameDay();
+			cut = automatic && reset ? Math.min(party.contributions.size(), Math.max(0,
+					required - Math.max(0, party.getTotalVotes() - party.contributions.size()))) : party.contributions.size();
+			if (party.historicalVoters == null) party.historicalVoters = new ArrayList<>(party.getVotedUsers());
+			var cohort = new java.util.LinkedHashSet<>(party.historicalVoters);
+			cohort.addAll(party.contributions.subList(0, cut)); voters = java.util.List.copyOf(cohort);
+			owner = party.sharedManager().sharedNativeUserStorageOwner();
+		}
+	}
+
+	private boolean allowed(Preparation next) {
+		var config = plugin.getSpecialRewardsConfig();
+		return preparation == next && generation == next.generation && sharedManager() != null
+				&& sharedManager().sharedNativeUserStorageOwner() == next.owner && getVotesRequired() == next.required
+				&& config.getVotePartyUserVotesRequired() == next.minimum && config.isVotePartyGiveAllPlayers() == next.all
+				&& config.isVotePartyGiveOnlinePlayersOnly() == next.onlineOnly
+				&& config.isVotePartyResetCount() == next.reset && config.getVotePartyIncreaseVotesRequired() == next.increase
+				&& (!next.automatic || config.isVotePartyEnabled() && getTotalVotes() >= next.required
+						&& (!config.isVotePartyOnlyOncePerDay() || !plugin.getServerData().isLastVotePartySameDay())
+						&& (!config.isVotePartyOnlyOncePerWeek() || !plugin.getServerData().isLastVotePartySameWeek()));
+	}
+
+	private void beginPreparation(boolean automatic, boolean force) {
+		var manager = sharedManager();
+		Preparation next;
+		synchronized (this) {
+			if (preparation != null) return;
+			next = new Preparation(this, automatic, force); preparation = next;
+			if (!allowed(next)) { preparation = null; return; }
+		}
+		try { plugin.getBukkitScheduler().runTask(plugin, () -> {
+			try {
+			synchronized (this) { if (!plugin.isEnabled() || !allowed(next)) { finishPreparation(next); return; } }
+			if (automatic) {
+				VotePartyEvent event = new VotePartyEvent(); Bukkit.getPluginManager().callEvent(event);
+				if (event.isCancelled()) { finishPreparation(next); return; }
+			}
+			var online = Bukkit.getOnlinePlayers().stream().map(p -> p.getUniqueId().toString()).toList();
+			runOnStorageWorker(manager, () -> prepareRecipients(next, online, manager));
+			} catch (RuntimeException failure) {
+				finishPreparation(next);
+				plugin.getLogger().warning("VoteParty platform preparation failed: " + failure.getClass().getSimpleName());
+			}
+		}); } catch (RuntimeException rejected) { finishPreparation(next); }
+	}
+
+	private synchronized void finishPreparation(Preparation next) { if (preparation == next) preparation = null; }
+
+	private void prepareRecipients(Preparation next, java.util.List<String> online,
+			com.bencodez.advancedcore.api.user.usercache.UserDataManager manager) {
+		try {
+			var ids = new java.util.LinkedHashSet<String>(next.all ? online : next.voters);
+			if (next.onlineOnly) ids.retainAll(online);
+			else if (next.all) ids.addAll(state.storedRecipients(next.owner));
+			var recipients = new ArrayList<VotingPluginUser>();
+			var future = new HashMap<String, Integer>();
+			for (int i = next.cut; i < contributions.size(); i++) future.merge(contributions.get(i), 1, Math::addExact);
+			// Neither native/cache reads nor the query run under the party monitor.
+			manager.withSharedNativeUserStorage(owner -> {
+				if (owner != next.owner) throw new IllegalStateException("VoteParty preparation owner changed");
+				for (String id : ids) {
+					var uuid = java.util.UUID.fromString(id);
+					if (manager.getPublishedCache(uuid) == null) manager.cacheUser(uuid, null);
+					if (manager.getPublishedCache(uuid) == null) throw new IllegalStateException("VoteParty recipient data unavailable");
+					VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, true);
+					user.userDataFetechMode(com.bencodez.advancedcore.api.user.UserDataFetchMode.DEFAULT);
+					if (next.minimum <= 0 || user.getVotePartyVotes() - future.getOrDefault(id, 0) >= next.minimum)
+						recipients.add(user);
+				}
+				return null;
+			});
+			manager.runStorageMaintenance(() -> {
+				// Maintenance retired the earlier snapshots; finish ALL detached loads before consuming the party.
+				var prepared = new java.util.LinkedHashMap<String, VotingPluginUser>();
+				for (VotingPluginUser user : recipients) prepared.put(user.getUUID(), user);
+				for (String id : future.keySet()) prepared.computeIfAbsent(id, value ->
+						plugin.getVotingPluginUserManager().getVotingPluginUser(java.util.UUID.fromString(value), true));
+				for (VotingPluginUser user : prepared.values()) {
+					var uuid = user.getJavaUUID();
+					if (manager.getPublishedCache(uuid) == null) manager.cacheUser(uuid, null);
+					if (manager.getPublishedCache(uuid) == null) throw new IllegalStateException("VoteParty recipient data unavailable");
+					user.userDataFetechMode(com.bencodez.advancedcore.api.user.UserDataFetchMode.DEFAULT);
+				}
+				synchronized (this) {
+					if (!allowed(next)) throw new IllegalStateException("VoteParty preparation invalidated");
+					int extra = next.automatic && next.increase > 0
+							? Math.addExact(plugin.getServerData().getVotePartyExtraRequired(), next.increase) : 0;
+					if (next.automatic && next.reset) state.setTotalVotes(getTotalVotes() - next.required);
+					contributions.subList(0, next.cut).clear(); historicalVoters = new ArrayList<>();
+					state.setVotedUsers(new ArrayList<>(new java.util.LinkedHashSet<>(contributions)));
+					if (next.automatic) {
+						if (next.increase > 0) plugin.getServerData().setVotePartyExtraRequired(extra);
+						plugin.getServerData().updateLastVoteParty();
+						if (plugin.getSpecialRewardsConfig().isVotePartyOnlyOncePerWeek()) plugin.getServerData().updateLastVotePartyWeek();
+					}
+					preparation = null;
+				}
+				state.resetUserCounts();
+				for (var entry : prepared.entrySet()) entry.getValue().setVotePartyVotes(future.getOrDefault(entry.getKey(), 0));
+			});
+
+			plugin.getBukkitScheduler().runTask(plugin, () -> rewardHandler.givePreparedRewards(recipients, next.force, next.firstToday));
+			if (next.automatic && next.reset && next.required > 0) check(null, next.force);
+		} catch (RuntimeException failure) {
+			finishPreparation(next);
+			plugin.getLogger().warning("VoteParty recipient preparation failed: " + failure.getClass().getSimpleName());
+		}
+	}
+
 }

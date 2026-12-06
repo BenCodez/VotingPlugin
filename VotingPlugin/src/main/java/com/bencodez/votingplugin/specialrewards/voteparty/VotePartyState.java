@@ -54,6 +54,29 @@ public final class VotePartyState {
 		resetUserCounts();
 	}
 
+	/** Unlike the legacy UUID convenience API, a failed query is not an empty result. */
+	List<String> storedRecipients(com.bencodez.advancedcore.AdvancedCorePlugin.UserStorageOwner preparedOwner) {
+		var manager = plugin.getUserManager().getDataManager();
+		if (manager.isPlatformOwnedThread()) {
+			throw new IllegalStateException("VoteParty recipient preparation requires a storage worker");
+		}
+		return manager.withSharedNativeUserStorage(owner -> {
+			if (owner == null || owner != preparedOwner || owner.mysql() == null) {
+				throw new IllegalStateException("VoteParty storage owner changed during preparation");
+			}
+			var rows = owner.mysql().getRowsQuery();
+			if (rows == null) throw new IllegalStateException("VoteParty recipient query failed");
+			var recipients = new java.util.LinkedHashSet<String>();
+			for (var row : rows) {
+				if (row == null || row.getValue() == null || !row.getValue().isString()) {
+					throw new IllegalStateException("VoteParty recipient query returned an invalid row");
+				}
+				recipients.add(java.util.UUID.fromString(row.getValue().getString()).toString());
+			}
+			return List.copyOf(recipients);
+		});
+	}
+
 	public void resetUserCounts() {
 		plugin.getUserManager().removeAllKeyValues(USER_COUNT_KEY, DataType.INTEGER);
 	}

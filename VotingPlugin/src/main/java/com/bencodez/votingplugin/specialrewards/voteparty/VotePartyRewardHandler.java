@@ -63,6 +63,18 @@ public final class VotePartyRewardHandler {
 		}
 	}
 
+	/** The caller owns the global scheduler; all recipient storage was prepared beforehand. */
+	void givePreparedRewards(java.util.List<VotingPluginUser> recipients, boolean forceBungee, boolean firstToday) {
+		MiscUtils.getInstance().broadcast(plugin.getSpecialRewardsConfig().getVotePartyBroadcast());
+		dispatchGlobalCommands(voteParty.getRandomPlayerName());
+		for (VotingPluginUser user : recipients) {
+			Runnable reward = () -> givePreparedReward(user, user.isOnline(), forceBungee, firstToday);
+			Player player = Bukkit.getPlayer(user.getJavaUUID());
+			if (player == null) reward.run();
+			else plugin.getBukkitScheduler().runTask(plugin, reward, player);
+		}
+	}
+
 	public String randomOnlinePlayerName() {
 		ArrayList<String> players = new ArrayList<>();
 		for (Player player : Bukkit.getOnlinePlayers()) {
