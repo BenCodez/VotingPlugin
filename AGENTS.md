@@ -39,6 +39,14 @@ artifact when dependencies change, avoid duplicate embedded packages, and update
 the package-phase size and runtime checks when a necessary dependency increases
 the artifact budget.
 
+### SQLite dependency ownership (mandatory)
+
+- Do not bundle SQLite JDBC Java classes, native libraries, or nested SQLite driver JARs in any downloadable VotingPlugin artifact (including universal, main, NeoForge, Fabric, numbered Jenkins and release artifacts). Do not relocate, hide or reintroduce SQLite through shaded/transitive dependencies. The ban is a hard packaging invariant, independent of the advisory size target.
+- Preserve SQLite storage functionality. Prefer the platform-provided JDBC driver on Bukkit/Spigot/Paper/Folia, as in 7.1.1. Where a compatible driver is absent, use the optional MySQLDriver provider from BenCodez/MySQLDriver or a loader-appropriate external provider maintained there. Proxy installations that do not use SQLite must not load or install it.
+- Keep SQLite JDBC dependencies test-scoped or provided/compile-only, never shaded. Test the actual output JAR and fail the package build on SQLite driver classes, native binaries, nested driver archives or dangling SQLite JDBC service entries. Apply the same rule to new profiles and modules.
+- Driver provisioning must be demand-driven, versioned and checksum-verified when automatic; do not hot-load executable plugin/mod downloads, overwrite administrator-managed installations, require MySQLDriver when a compatible platform driver is already available, or silently change storage types. Native loading and driver lifecycle belong to the external provider, not VotingPlugin.
+- Before shipping a packaging change, prove 7.1.1 drop-in SQLite upgrades and real server startup/transactions without a bundled driver on supported platforms, including offline startup with the platform or provider already installed. Require loader-visible external SQLite and actual NeoForge/Fabric acceptance before advertising support. Keep the rule and artifact checks enforced in future dependency updates.
+
 ## Drop-in upgrade and compatibility contract
 
 Treat compatibility as a release invariant for every new feature, refactor, fix, storage change, protocol change, and dependency change. Unless the task explicitly says otherwise, a VotingPlugin upgrade must be a **drop-in JAR replacement**: an administrator replaces the existing VotingPlugin JAR, starts/reloads as normally supported, and does not need any other deployment change.
