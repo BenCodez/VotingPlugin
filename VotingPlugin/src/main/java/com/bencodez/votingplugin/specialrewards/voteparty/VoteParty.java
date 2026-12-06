@@ -346,9 +346,12 @@ public class VoteParty implements Listener {
 	/**
 	 * Resets the vote party state.
 	 *
+	 * Shared MySQL resets are queued with votes; returning indicates admission.
+	 *
 	 * @param override whether to override total votes to zero
 	 */
 	public void reset(boolean override) {
+		if (queueShared(() -> reset(override))) return;
 		synchronized (this) {
 			invalidatePreparation();
 			if (override) state.setTotalVotes(0);
@@ -486,7 +489,10 @@ public class VoteParty implements Listener {
 
 	private synchronized void invalidatePreparation() {
 		generation++;
-		if (preparation != null && !preparation.committed) finishPreparation(preparation);
+		if (preparation != null && !preparation.committed) {
+			if (!preparation.automatic) forcedRequests.removeFirst();
+			finishPreparation(preparation);
+		}
 		contributions.clear(); historicalVoters = null;
 	}
 
@@ -659,7 +665,7 @@ public class VoteParty implements Listener {
 		}
 		stopRecoveryIfIdle();
 		var manager = sharedManager();
-		if (manager != null && (!forcedRequests.isEmpty() || automaticPending)) {
+		if (manager != null && (!forcedRequests.isEmpty() || automaticPending) && (next.automatic || next.committed)) {
 			try { runOnStorageWorker(manager, this::drainPendingRequests); }
 			catch (RuntimeException rejected) { /* The existing pulse still owns the pending requests. */ }
 		}
@@ -669,7 +675,6 @@ public class VoteParty implements Listener {
 		if (preparation != null) return;
 		if (!forcedRequests.isEmpty()) {
 			startPreparation(false, forcedRequests.peekFirst());
-			if (preparation != null) forcedRequests.removeFirst();
 		} else if (automaticPending) {
 			if (automaticEligible(getVotesRequired())) startPreparation(true, automaticForce);
 			if (preparation != null || !automaticEligible(getVotesRequired())) {
@@ -756,6 +761,7 @@ public class VoteParty implements Listener {
 						if (plugin.getSpecialRewardsConfig().isVotePartyOnlyOncePerWeek()) plugin.getServerData().updateLastVotePartyWeek();
 					}
 					next.committed = true;
+					if (!next.automatic) forcedRequests.removeFirst();
 				}
 				state.resetUserCounts();
 				for (var entry : prepared.entrySet()) entry.getValue().setVotePartyVotes(future.getOrDefault(entry.getKey(), 0));

@@ -942,4 +942,45 @@ class VotePartyRecipientPreparationTest {
         verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
     }
 
+    @Test void resetIsOneOrderedOperationAfterAnAlreadyQueuedVote() {
+        party.setTotalVotes(0);
+        party.vote(user, true, false, true);
+        party.reset(true);
+        drain();
+        assertEquals(0, party.getTotalVotes(), "reset must follow the earlier queued vote in full");
+        assertTrue(party.getVotedUsers().isEmpty()); assertEquals(0, personal.get());
+        verify(mysql, never()).getRowsQuery();
+    }
+    @Test void admittedForceSurvivesEquivalentPrecommitConfigurationReplacement() throws Exception {
+        party.giveRewards(user, true);
+        worker = true; try { storage.remove().run(); } finally { worker = false; }
+        var replacement = new YamlConfiguration(); replacement.loadFromString(rewardData.saveToString());
+        doReturn(replacement).when(config).getData();
+        drain(); recoveryPulse(); drain();
+        var options = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+        verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), options.capture());
+        assertEquals("synthetic-backend", options.getValue().getServer());
+        verify(mysql).getRowsQuery();
+        assertEquals(3, party.getTotalVotes());
+    }
+
+    @Test void forcedQueryFailureBacksOffAndRecoversWithoutAnotherRequest() {
+        when(mysql.getRowsQuery()).thenReturn(null);
+        party.giveRewards(user, true); drain();
+        verify(mysql).getRowsQuery(); assertEquals(3, party.getTotalVotes()); assertEquals(3, personal.get());
+        verify(rewards, never()).giveReward(any(), any(), anyString(), any());
+        when(mysql.getRowsQuery()).thenReturn(new ArrayList<>());
+        recoveryPulse(); drain();
+        verify(mysql, times(2)).getRowsQuery();
+        verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
+    }
+    @Test void explicitResetStillCancelsAnUncommittedForcedAttempt() {
+        party.giveRewards(user, true);
+        worker = true; try { storage.remove().run(); } finally { worker = false; }
+        party.reset(true); drain(); recoveryPulse(); drain();
+        assertEquals(0, party.getTotalVotes()); assertEquals(0, personal.get());
+        verify(mysql, never()).getRowsQuery();
+        verify(rewards, never()).giveReward(any(), any(), anyString(), any());
+    }
+
 }
