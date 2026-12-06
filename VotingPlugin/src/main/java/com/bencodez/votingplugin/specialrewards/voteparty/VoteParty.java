@@ -39,6 +39,8 @@ public class VoteParty implements Listener {
 	// Coalesce automatic checks while busy; ResetCount=false must not create a self-triggering loop.
 	private boolean automaticPending, automaticForce;
 	private final List<Reminder> automaticReminders = new ArrayList<>();
+	private java.util.concurrent.ScheduledFuture<?> retry;
+	private boolean recoveryQueued;
 
 	/**
 	 * Constructs a new VoteParty.
@@ -491,8 +493,8 @@ public class VoteParty implements Listener {
 	private static final class Preparation {
 		boolean committed, started, debited;
 		long submission;
+		int requiredDelta;
 		com.bencodez.simpleapi.folialib.wrapper.task.WrappedTask task;
-		java.util.concurrent.ScheduledFuture<?> retry;
 		Runnable callback, workerContinuation;
 		final List<Reminder> reminders = new ArrayList<>();
 		final org.bukkit.configuration.file.FileConfiguration configuration;
@@ -550,8 +552,11 @@ public class VoteParty implements Listener {
 	}
 
 	private synchronized void beginPreparation(boolean automatic, boolean force) {
+		if (automatic && preparation == null && forcedRequests.isEmpty() && !automaticPending
+				&& !automaticEligible(getVotesRequired())) return;
 		if (automatic) { automaticPending = true; automaticForce = force; }
 		else forcedRequests.addLast(force);
+		ensureRecoveryPulse();
 		drainPendingRequests();
 	}
 
@@ -571,20 +576,42 @@ public class VoteParty implements Listener {
 				continueOnStorageWorker(next, manager, () -> prepareRecipients(next, online, manager));
 			} catch (RuntimeException failure) { finishPreparation(next); }
 		};
-		// A scheduler entry is a wakeup, not ownership of the preparation or committed payload.
-		try { next.retry = plugin.getTimer().scheduleWithFixedDelay(() -> {
-			try { runOnStorageWorker(manager, () -> {
-				resumeStorageContinuation(next);
-				synchronized (this) {
-					if (!plugin.isEnabled()) return;
-					if (preparation == null) drainPendingRequests();
-					if (preparation != next) { if (next.retry != null) next.retry.cancel(false); return; }
-					if (!next.started && (next.task == null || next.task.isCancelled())) submitPreparation(next);
-				}
-			}); } catch (RuntimeException rejected) { /* Retain the same attempt for the next pulse. */ }
-		}, 1, 1, java.util.concurrent.TimeUnit.SECONDS);
-		} catch (RuntimeException rejected) { finishPreparation(next); return; }
+
 		submitPreparation(next);
+	}
+
+	/** One clock owns both the current attempt and queued requests, including declined admission. */
+	private void ensureRecoveryPulse() {
+		if (retry != null && !retry.isCancelled() && !retry.isDone()) return;
+		try { retry = plugin.getTimer().scheduleWithFixedDelay(this::queueRecovery, 1, 1,
+				java.util.concurrent.TimeUnit.SECONDS); }
+		catch (RuntimeException rejected) { plugin.getLogger().warning("VoteParty recovery scheduler unavailable"); }
+	}
+
+	private void queueRecovery() {
+		var manager = sharedManager();
+		synchronized (this) {
+			if (!plugin.isEnabled() || manager == null || recoveryQueued) return;
+			recoveryQueued = true;
+		}
+		try { runOnStorageWorker(manager, () -> {
+			try {
+				Preparation next;
+				synchronized (this) { next = preparation; }
+				if (next != null) resumeStorageContinuation(next);
+				synchronized (this) {
+					drainPendingRequests(); next = preparation;
+					if (next != null && !next.started && (next.task == null || next.task.isCancelled())) submitPreparation(next);
+					stopRecoveryIfIdle();
+				}
+			} finally { synchronized (this) { recoveryQueued = false; } }
+		}); } catch (RuntimeException rejected) { synchronized (this) { recoveryQueued = false; } }
+	}
+
+	private void stopRecoveryIfIdle() {
+		if (preparation == null && forcedRequests.isEmpty() && !automaticPending && retry != null) {
+			retry.cancel(false); retry = null;
+		}
 	}
 
 	private void continueOnStorageWorker(Preparation next,
@@ -624,13 +651,13 @@ public class VoteParty implements Listener {
 	private synchronized void finishPreparation(Preparation next) {
 		if (preparation != next) return;
 		preparation = null;
-		int shift = next.debited ? next.required + (next.committed ? Math.max(0, next.increase) : 0) : 0;
+		int shift = (next.debited ? next.required : 0) + next.requiredDelta;
 		for (Reminder reminder : next.reminders) {
 			Reminder decided = reminder.shift(shift);
 			if (shift > 0 && automaticPending && decided.needed() <= 0) automaticReminders.add(decided);
 			else sendReminder(decided);
 		}
-		if (next.retry != null && forcedRequests.isEmpty() && !automaticPending) next.retry.cancel(false);
+		stopRecoveryIfIdle();
 		var manager = sharedManager();
 		if (manager != null && (!forcedRequests.isEmpty() || automaticPending)) {
 			try { runOnStorageWorker(manager, this::drainPendingRequests); }
@@ -640,14 +667,19 @@ public class VoteParty implements Listener {
 
 	private synchronized void drainPendingRequests() {
 		if (preparation != null) return;
-		if (!forcedRequests.isEmpty()) startPreparation(false, forcedRequests.removeFirst());
-		else if (automaticPending) {
-			boolean force = automaticForce; automaticPending = false;
-			var reminders = List.copyOf(automaticReminders); automaticReminders.clear();
-			startPreparation(true, force);
-			if (preparation != null) preparation.reminders.addAll(reminders);
-			else reminders.forEach(this::sendReminder);
+		if (!forcedRequests.isEmpty()) {
+			startPreparation(false, forcedRequests.peekFirst());
+			if (preparation != null) forcedRequests.removeFirst();
+		} else if (automaticPending) {
+			if (automaticEligible(getVotesRequired())) startPreparation(true, automaticForce);
+			if (preparation != null || !automaticEligible(getVotesRequired())) {
+				automaticPending = false;
+				var reminders = List.copyOf(automaticReminders); automaticReminders.clear();
+				if (preparation != null) preparation.reminders.addAll(reminders);
+				else reminders.forEach(this::sendReminder);
+			}
 		}
+		stopRecoveryIfIdle();
 	}
 
 	private void prepareRecipients(Preparation next, java.util.List<String> online,
@@ -716,7 +748,10 @@ public class VoteParty implements Listener {
 					contributions.subList(0, next.cut).clear(); historicalVoters = new ArrayList<>();
 					state.setVotedUsers(new ArrayList<>(new java.util.LinkedHashSet<>(contributions)));
 					if (next.automatic) {
-						if (next.increase > 0) plugin.getServerData().setVotePartyExtraRequired(extra);
+						if (next.increase > 0) {
+							plugin.getServerData().setVotePartyExtraRequired(extra);
+							next.requiredDelta = getVotesRequired() - next.required;
+						}
 						plugin.getServerData().updateLastVoteParty();
 						if (plugin.getSpecialRewardsConfig().isVotePartyOnlyOncePerWeek()) plugin.getServerData().updateLastVotePartyWeek();
 					}

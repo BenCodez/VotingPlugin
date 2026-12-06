@@ -59,6 +59,7 @@ class VotePartyRecipientPreparationTest {
     private ScheduledExecutorService timer;
     private final AtomicReference<Runnable> recoveryPulse = new AtomicReference<>();
     private Consumer<Runnable> platformSubmission = platform::add;
+    private final AtomicReference<java.util.concurrent.ScheduledFuture<?>> recoveryHandle = new AtomicReference<>();
     private final List<com.bencodez.simpleapi.folialib.wrapper.task.WrappedTask> handles = new ArrayList<>();
     private final AtomicReference<UserStorageOwner> nativeOwner = new AtomicReference<>();
     private ServerData server;
@@ -135,7 +136,11 @@ class VotePartyRecipientPreparationTest {
         when(plugin.getTimer()).thenReturn(recoveryTimer);
         doAnswer(c -> {
             recoveryPulse.set(c.getArgument(0));
-            return mock(java.util.concurrent.ScheduledFuture.class);
+            var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+            var handle = mock(java.util.concurrent.ScheduledFuture.class);
+            when(handle.isCancelled()).thenAnswer(call -> cancelled.get());
+            when(handle.cancel(anyBoolean())).thenAnswer(call -> { cancelled.set(true); return true; });
+            recoveryHandle.set(handle); return handle;
         }).when(recoveryTimer).scheduleWithFixedDelay(any(Runnable.class), eq(1L), eq(1L), eq(java.util.concurrent.TimeUnit.SECONDS));
         when(timer.schedule(any(Runnable.class), anyLong(), any(java.util.concurrent.TimeUnit.class)))
                 .thenReturn(mock(java.util.concurrent.ScheduledFuture.class));
@@ -241,7 +246,7 @@ class VotePartyRecipientPreparationTest {
 
     private void recoveryPulse() {
         assertNotNull(recoveryPulse.get(), "recovery must have a wakeup independent of the failed user-storage job");
-        recoveryPulse.get().run();
+        if (!recoveryHandle.get().isCancelled()) recoveryPulse.get().run();
     }
 
     private void drain() {
@@ -896,6 +901,45 @@ class VotePartyRecipientPreparationTest {
         verify(broadcaster).broadcast("needed-6 FirstSynthetic");
         verify(broadcaster).broadcast("needed-5 SecondSynthetic");
         assertEquals(1, party.getTotalVotes()); assertEquals(6, party.getVotesRequired());
+    }
+
+    @Test void resetDisabledReminderIncludesTheCommittedThresholdIncrease() {
+        party.setTotalVotes(0);
+        when(config.getVotePartyVotesRequired()).thenReturn(1); rewardData.set("VoteParty.VotesRequired", 1);
+        when(config.isVotePartyResetCount()).thenReturn(false);
+        when(config.getVotePartyIncreaseVotesRequired()).thenReturn(3);
+        when(config.getVotePartyVoteReminderAtVotes()).thenReturn(new ArrayList<>(List.of(3)));
+        when(config.getVotePartyVoteReminderBroadcast()).thenReturn("needed-%votesrequired%");
+        when(user.getPlayerName()).thenReturn("SyntheticVoter");
+        var extra = new AtomicInteger();
+        when(server.getVotePartyExtraRequired()).thenAnswer(c -> extra.get());
+        doAnswer(c -> { extra.set(c.getArgument(0)); return null; }).when(server).setVotePartyExtraRequired(anyInt());
+        party.vote(user, true, false, true); drain();
+        assertEquals(1, party.getTotalVotes()); assertEquals(4, party.getVotesRequired());
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("needed-3");
+    }
+    @Test void declinedAdmissionRetainsRecoveryForEveryPendingManualRequest() {
+        when(config.getVotePartyBroadcast()).thenReturn("manual-party");
+        startBeforePlatformSnapshot();
+        for (int n = 0; n < 3; n++) party.giveRewards(user, false);
+        worker = true; try { while (!storage.isEmpty()) storage.remove().run(); } finally { worker = false; }
+        rewardData.set("VoteParty.UserVotesRequired", 100);
+        drain(); recoveryPulse(); drain();
+        rewardData.set("VoteParty.UserVotesRequired", 2);
+        recoveryPulse(); drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster, times(3)).broadcast("manual-party");
+        verify(mysql, times(3)).getRowsQuery();
+        assertEquals(3, party.getTotalVotes());
+    }
+
+    @Test void recoveryWakeupsDoNotAccumulateBehindABlockedStorageWorker() {
+        startBeforePlatformSnapshot();
+        recoveryPulse(); recoveryPulse(); recoveryPulse();
+        assertEquals(1, storage.size(), "only one recovery wakeup may wait behind storage work");
+        drain(); assertEquals(0, party.getTotalVotes());
+        verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
     }
 
 }
