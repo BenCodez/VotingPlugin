@@ -71,7 +71,9 @@ public final class VotePartyRewardHandler {
 			Runnable reward = () -> givePreparedReward(user, user.isOnline(), forceBungee, firstToday);
 			Player player = Bukkit.getPlayer(user.getJavaUUID());
 			if (player == null) reward.run();
-			else plugin.getBukkitScheduler().runTask(plugin, reward, player);
+			else com.bencodez.votingplugin.util.BukkitCompletionScheduler.run(plugin, player, reward,
+					() -> givePreparedReward(user, false, forceBungee, firstToday),
+					() -> plugin.getLogger().warning("VoteParty recipient scheduler unavailable"));
 		}
 	}
 

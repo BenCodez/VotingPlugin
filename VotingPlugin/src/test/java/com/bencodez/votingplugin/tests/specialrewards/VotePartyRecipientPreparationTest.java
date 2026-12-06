@@ -58,8 +58,8 @@ class VotePartyRecipientPreparationTest {
     private boolean worker;
     private ScheduledExecutorService timer;
     private final AtomicReference<Runnable> recoveryPulse = new AtomicReference<>();
-    private final List<java.util.concurrent.Future<?>> preparationJobs = new ArrayList<>();
-    private final AtomicInteger resets = new AtomicInteger();
+    private Consumer<Runnable> platformSubmission = platform::add;
+    private final List<com.bencodez.simpleapi.folialib.wrapper.task.WrappedTask> handles = new ArrayList<>();
     private final AtomicReference<UserStorageOwner> nativeOwner = new AtomicReference<>();
     private ServerData server;
     private com.bencodez.advancedcore.data.ServerData file;
@@ -193,17 +193,18 @@ class VotePartyRecipientPreparationTest {
         when(scheduler.getFoliaLib()).thenReturn(folia);
         when(folia.getImpl()).thenReturn(implementation);
         when(implementation.runLater(any(Runnable.class), anyLong())).thenAnswer(c -> {
-            platform.add(c.getArgument(0));
-            return mock(com.bencodez.simpleapi.folialib.wrapper.task.WrappedTask.class);
+            platformSubmission.accept(c.getArgument(0));
+            var handle = mock(com.bencodez.simpleapi.folialib.wrapper.task.WrappedTask.class);
+            handles.add(handle); return handle;
         });
         when(implementation.runAtEntityLater(any(Entity.class), any(Runnable.class), any(Runnable.class), anyLong()))
                 .thenAnswer(c -> {
                     platform.add(c.getArgument(1));
                     return mock(com.bencodez.simpleapi.folialib.wrapper.task.WrappedTask.class);
                 });
-        doAnswer(c -> { platform.add(c.getArgument(1)); return null; })
+        doAnswer(c -> { platformSubmission.accept(c.getArgument(1)); return null; })
                 .when(scheduler).runTask(eq(plugin), any(Runnable.class));
-        doAnswer(c -> { platform.add(c.getArgument(1)); return null; })
+        doAnswer(c -> { platformSubmission.accept(c.getArgument(1)); return null; })
                 .when(scheduler).runTask(eq(plugin), any(Runnable.class), any(Entity.class));
         bukkit = mockStatic(Bukkit.class);
         var coreInstance = mock(com.bencodez.advancedcore.AdvancedCorePlugin.class, RETURNS_DEEP_STUBS);
@@ -234,12 +235,7 @@ class VotePartyRecipientPreparationTest {
 
     private void acceptStorageSubmissions() {
         doAnswer(c -> { storage.add(c.getArgument(0)); return null; }).when(timer).execute(any(Runnable.class));
-        doAnswer(c -> {
-            var job = mock(java.util.concurrent.Future.class);
-            preparationJobs.add(job);
-            storage.add(c.getArgument(0));
-            return job;
-        }).when(timer).submit(any(Runnable.class));
+
     }
 
     private void recoveryPulse() {
@@ -364,10 +360,10 @@ class VotePartyRecipientPreparationTest {
         assertEquals(3, party.getTotalVotes()); assertEquals(3, personal.get());
         verify(mysql, never()).getRowsQuery();
     }
-    @Test void cancellationPreservesCountsAndEligibility() {
+    @Test void cancellationKeepsReleasedDebitAndPersonalEligibility() {
         doAnswer(c -> { ((com.bencodez.votingplugin.events.VotePartyEvent)c.getArgument(0)).setCancelled(true); return null; })
                 .when(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
-        party.check(user, false); drain(); assertEquals(3, party.getTotalVotes()); assertEquals(3, personal.get());
+        party.check(user, false); drain(); assertEquals(0, party.getTotalVotes()); assertEquals(3, personal.get());
         verify(mysql, never()).getRowsQuery();
     }
     @Test void dayAndWeekRestrictionsDoNotStartPreparation() {
@@ -451,6 +447,96 @@ class VotePartyRecipientPreparationTest {
         when(config.getVotePartyVotesRequired()).thenReturn(0);
         party.check(user, false); drain();
         assertEquals(3, party.getTotalVotes());
+        verify(rewards).giveReward(eq(user), eq(rewardData), anyString(), any(RewardOptions.class));
+    }
+
+    @Test void rejectedCommittedWakeupRetainsPayloadAndThenChecksTheNextParty() {
+        var attempts = new AtomicInteger(); var rejected = new AtomicInteger();
+        platformSubmission = task -> {
+            if (attempts.incrementAndGet() == 2) { rejected.incrementAndGet(); throw new RejectedExecutionException(); }
+            platform.add(task);
+        };
+        startBeforePlatformSnapshot();
+        for (int n = 0; n < 3; n++) party.addTotal(user);
+        drain(); assertEquals(1, rejected.get()); assertEquals(3, party.getTotalVotes());
+        verify(rewards, never()).giveReward(any(), any(), anyString(), any());
+        recoveryPulse(); drain();
+        assertEquals(0, party.getTotalVotes());
+        verify(rewards, times(2)).giveReward(eq(user), eq(rewardData), anyString(), any(RewardOptions.class));
+        recoveryPulse(); drain();
+        verify(rewards, times(2)).giveReward(eq(user), eq(rewardData), anyString(), any(RewardOptions.class));
+    }
+    @Test void cancelledPrestartWakeupCanRecoverWithoutAnotherVote() {
+        startBeforePlatformSnapshot();
+        Runnable stale = platform.remove();
+        if (!handles.isEmpty()) when(handles.get(0).isCancelled()).thenReturn(true);
+        recoveryPulse(); drain();
+        assertEquals(0, party.getTotalVotes());
+        verify(rewards).giveReward(eq(user), eq(rewardData), anyString(), any(RewardOptions.class));
+        stale.run(); drain();
+        verify(rewards).giveReward(eq(user), eq(rewardData), anyString(), any(RewardOptions.class));
+    }
+    @Test void forceWhileAutomaticPreparationIsCancelledStillRunsInWorkerOrder() {
+        doAnswer(c -> { ((com.bencodez.votingplugin.events.VotePartyEvent)c.getArgument(0)).setCancelled(true); return null; })
+                .when(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
+        startBeforePlatformSnapshot(); party.giveRewards(user, true); drain();
+        var options = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+        verify(rewards).giveReward(eq(user), eq(rewardData), anyString(), options.capture());
+        assertEquals("synthetic-backend", options.getValue().getServer());
+        assertEquals(0, party.getTotalVotes());
+    }
+    @Test void forceWhileAutomaticQueryFailsIsRetainedForItsOwnAttempt() {
+        when(mysql.getRowsQuery()).thenReturn(null, new ArrayList<>());
+        startBeforePlatformSnapshot(); party.giveRewards(user, true); drain();
+        verify(mysql, times(2)).getRowsQuery();
+        verify(rewards).giveReward(eq(user), eq(rewardData), anyString(), any(RewardOptions.class));
+        assertEquals(3, party.getTotalVotes());
+    }
+    @Test void metadataSettersPublishInsideTheSameLockAsInvalidation() {
+        doAnswer(c -> {
+            assertTrue(Thread.holdsLock(party), "count publication must exclude cohort snapshot");
+            fileRoot.getConfigurationSection("VotingPlugin").set(c.getArgument(0), c.getArgument(1)); return null;
+        }).when(server).setInt(anyString(), anyInt());
+        doAnswer(c -> {
+            assertTrue(Thread.holdsLock(party), "voter publication must exclude cohort snapshot");
+            fileRoot.getConfigurationSection("VotingPlugin").set(c.getArgument(0), c.getArgument(1)); return null;
+        }).when(server).setStringList(anyString(), anyList());
+        party.setTotalVotes(3); party.setVotedUsers(new ArrayList<>(List.of(ID.toString())));
+    }
+    @Test void futureSuffixIsCapturedUnderTheInvalidationLock() throws Exception {
+        var guarded = new ArrayList<String>() {
+            @Override public String get(int index) {
+                assertTrue(Thread.holdsLock(party), "future suffix read must exclude invalidation");
+                return super.get(index);
+            }
+        };
+        Field field = VoteParty.class.getDeclaredField("contributions"); field.setAccessible(true); field.set(party, guarded);
+        startBeforePlatformSnapshot(); party.addTotal(user); drain();
+        assertEquals(1, party.getTotalVotes());
+    }
+    @Test @SuppressWarnings("unchecked")
+    void retiredEntitySchedulerUsesDistinctOfflineFallback() {
+        var player = mock(Player.class); when(player.getUniqueId()).thenReturn(ID);
+        bukkit.when(() -> Bukkit.getPlayer(ID)).thenReturn(player);
+        var scheduler = plugin.getBukkitScheduler().getFoliaLib().getImpl();
+        when(scheduler.runAtEntityWithFallback(eq(player), any(), any(Runnable.class)))
+                .thenReturn(com.bencodez.votingplugin.tests.util.EntityTaskResultTestCompat.schedulerRetired());
+        party.check(user, false); drain();
+        var options = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+        verify(rewards).giveReward(eq(user), eq(rewardData), anyString(), options.capture());
+        assertFalse(options.getValue().isOnline(), "retirement fallback must use ordinary offline reward behavior");
+    }
+
+    @Test void rejectedInitialWakeupRecoversWithoutAnotherVote() {
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        platformSubmission = task -> {
+            if (attempts.getAndIncrement() == 0) throw new java.util.concurrent.RejectedExecutionException();
+            platform.add(task);
+        };
+        party.check(user, false); drain();
+        assertEquals(3, party.getTotalVotes());
+        recoveryPulse(); drain();
+        assertEquals(0, party.getTotalVotes());
         verify(rewards).giveReward(eq(user), eq(rewardData), anyString(), any(RewardOptions.class));
     }
 

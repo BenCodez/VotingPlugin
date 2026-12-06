@@ -35,6 +35,7 @@ public class VoteParty implements Listener {
 	private final java.util.List<String> contributions = new ArrayList<>();
 	private java.util.List<String> historicalVoters;
 	private Preparation preparation;
+	private final java.util.ArrayDeque<Boolean> forcedRequests = new java.util.ArrayDeque<>();
 
 	/**
 	 * Constructs a new VoteParty.
@@ -340,11 +341,11 @@ public class VoteParty implements Listener {
 	 * @param override whether to override total votes to zero
 	 */
 	public void reset(boolean override) {
-		invalidatePreparation();
-		if (override) {
-			setTotalVotes(0);
+		synchronized (this) {
+			invalidatePreparation();
+			if (override) state.setTotalVotes(0);
+			state.setVotedUsers(new ArrayList<>());
 		}
-		setVotedUsers(new ArrayList<>());
 		resetVotePartyCount();
 	}
 
@@ -361,7 +362,7 @@ public class VoteParty implements Listener {
 	 *
 	 * @param value the new total votes
 	 */
-	public void setTotalVotes(int value) {
+	public synchronized void setTotalVotes(int value) {
 		if (!onStorageWorker.get()) invalidatePreparation();
 		state.setTotalVotes(value);
 	}
@@ -371,7 +372,7 @@ public class VoteParty implements Listener {
 	 *
 	 * @param value the new voted users
 	 */
-	public void setVotedUsers(List<String> value) {
+	public synchronized void setVotedUsers(List<String> value) {
 		if (!onStorageWorker.get()) invalidatePreparation();
 		state.setVotedUsers(value);
 	}
@@ -438,9 +439,18 @@ public class VoteParty implements Listener {
 		});
 	}
 
-	private synchronized void invalidatePreparation() { generation++; preparation = null; contributions.clear(); historicalVoters = null; }
+	private synchronized void invalidatePreparation() {
+		generation++;
+		if (preparation != null && !preparation.committed) finishPreparation(preparation);
+		contributions.clear(); historicalVoters = null;
+	}
 
 	private static final class Preparation {
+		boolean committed, started;
+		long submission;
+		com.bencodez.simpleapi.folialib.wrapper.task.WrappedTask task;
+		java.util.concurrent.ScheduledFuture<?> retry;
+		Runnable callback;
 		final long generation;
 		final int required, minimum, increase, cut;
 		final boolean automatic, reset, all, onlineOnly, force, firstToday;
@@ -478,27 +488,65 @@ public class VoteParty implements Listener {
 		var manager = sharedManager();
 		Preparation next;
 		synchronized (this) {
-			if (preparation != null) return;
+			if (preparation != null) { if (!automatic) forcedRequests.addLast(force); return; }
 			next = new Preparation(this, automatic, force); preparation = next;
 			if (!allowed(next)) { preparation = null; return; }
 		}
-		try { plugin.getBukkitScheduler().runTask(plugin, () -> {
+		next.callback = () -> {
 			try {
-			synchronized (this) { if (!plugin.isEnabled() || !allowed(next)) { finishPreparation(next); return; } }
-			if (automatic) {
-				VotePartyEvent event = new VotePartyEvent(); Bukkit.getPluginManager().callEvent(event);
-				if (event.isCancelled()) { finishPreparation(next); return; }
-			}
-			var online = Bukkit.getOnlinePlayers().stream().map(p -> p.getUniqueId().toString()).toList();
-			runOnStorageWorker(manager, () -> prepareRecipients(next, online, manager));
-			} catch (RuntimeException failure) {
-				finishPreparation(next);
-				plugin.getLogger().warning("VoteParty platform preparation failed: " + failure.getClass().getSimpleName());
-			}
-		}); } catch (RuntimeException rejected) { finishPreparation(next); }
+				synchronized (this) { if (!plugin.isEnabled() || !allowed(next)) { finishPreparation(next); return; } }
+				if (automatic) {
+					VotePartyEvent event = new VotePartyEvent(); Bukkit.getPluginManager().callEvent(event);
+					if (event.isCancelled()) {
+						synchronized (this) {
+							if (allowed(next) && next.reset) state.setTotalVotes(getTotalVotes() - next.required);
+							finishPreparation(next);
+						}
+						return;
+					}
+				}
+				var online = Bukkit.getOnlinePlayers().stream().map(p -> p.getUniqueId().toString()).toList();
+				runOnStorageWorker(manager, () -> prepareRecipients(next, online, manager));
+			} catch (RuntimeException failure) { finishPreparation(next); }
+		};
+		// A scheduler entry is a wakeup, not ownership of the preparation or committed payload.
+		try { next.retry = plugin.getTimer().scheduleWithFixedDelay(() -> {
+			try { runOnStorageWorker(manager, () -> {
+				synchronized (this) {
+					if (preparation != next || !plugin.isEnabled()) return;
+					if (!next.started && (next.task == null || next.task.isCancelled())) submitPreparation(next);
+				}
+			}); } catch (RuntimeException rejected) { /* Retain the same attempt for the next pulse. */ }
+		}, 1, 1, java.util.concurrent.TimeUnit.SECONDS);
+		} catch (RuntimeException rejected) { finishPreparation(next); return; }
+		submitPreparation(next);
 	}
 
-	private synchronized void finishPreparation(Preparation next) { if (preparation == next) preparation = null; }
+	private synchronized void submitPreparation(Preparation next) {
+		if (preparation != next || next.started) return;
+		long submission = ++next.submission;
+		try {
+			next.task = plugin.getBukkitScheduler().getFoliaLib().getImpl().runLater(() -> {
+				synchronized (this) {
+					if (preparation != next || next.started || next.submission != submission) return;
+					next.started = true;
+				}
+				next.callback.run();
+			}, 1L);
+		} catch (RuntimeException rejected) { next.task = null; }
+	}
+
+	private synchronized void finishPreparation(Preparation next) {
+		if (preparation != next) return;
+		preparation = null;
+		if (next.retry != null) next.retry.cancel(false);
+		var manager = sharedManager();
+		if (manager != null && !forcedRequests.isEmpty()) {
+			boolean force = forcedRequests.removeFirst();
+			try { runOnStorageWorker(manager, () -> beginPreparation(false, force)); }
+			catch (RuntimeException rejected) { forcedRequests.addFirst(force); }
+		}
+	}
 
 	private void prepareRecipients(Preparation next, java.util.List<String> online,
 			com.bencodez.advancedcore.api.user.usercache.UserDataManager manager) {
@@ -508,7 +556,10 @@ public class VoteParty implements Listener {
 			else if (next.all) ids.addAll(state.storedRecipients(next.owner));
 			var recipients = new ArrayList<VotingPluginUser>();
 			var future = new HashMap<String, Integer>();
-			for (int i = next.cut; i < contributions.size(); i++) future.merge(contributions.get(i), 1, Math::addExact);
+			synchronized (this) {
+				if (!allowed(next)) throw new IllegalStateException("VoteParty preparation invalidated");
+				for (int i = next.cut; i < contributions.size(); i++) future.merge(contributions.get(i), 1, Math::addExact);
+			}
 			// Neither native/cache reads nor the query run under the party monitor.
 			manager.withSharedNativeUserStorage(owner -> {
 				if (owner != next.owner) throw new IllegalStateException("VoteParty preparation owner changed");
@@ -547,14 +598,23 @@ public class VoteParty implements Listener {
 						plugin.getServerData().updateLastVoteParty();
 						if (plugin.getSpecialRewardsConfig().isVotePartyOnlyOncePerWeek()) plugin.getServerData().updateLastVotePartyWeek();
 					}
-					preparation = null;
+					next.committed = true;
 				}
 				state.resetUserCounts();
 				for (var entry : prepared.entrySet()) entry.getValue().setVotePartyVotes(future.getOrDefault(entry.getKey(), 0));
 			});
 
-			plugin.getBukkitScheduler().runTask(plugin, () -> rewardHandler.givePreparedRewards(recipients, next.force, next.firstToday));
-			if (next.automatic && next.reset && next.required > 0) check(null, next.force);
+			synchronized (this) {
+				next.callback = () -> {
+					try { rewardHandler.givePreparedRewards(recipients, next.force, next.firstToday); }
+					finally {
+						finishPreparation(next);
+						if (next.automatic && next.reset && next.required > 0) check(null, next.force);
+					}
+				};
+				next.started = false; next.task = null;
+				submitPreparation(next);
+			}
 		} catch (RuntimeException failure) {
 			finishPreparation(next);
 			plugin.getLogger().warning("VoteParty recipient preparation failed: " + failure.getClass().getSimpleName());
