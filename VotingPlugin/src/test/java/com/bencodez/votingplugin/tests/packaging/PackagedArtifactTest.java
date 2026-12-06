@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -38,9 +39,7 @@ public class PackagedArtifactTest {
             assertTrue(modMetadata.contains("modId=\"votingplugin\""));
             assertFalse(modMetadata.contains("${"), "NeoForge metadata must have a resolved version");
             assertNotNull(artifact.getEntry("com/bencodez/votingplugin/neoforge/NeoForgeVotingPlugin.class"));
-            assertNotNull(artifact.getEntry("org/sqlite/JDBC.class"));
-            assertNotNull(artifact.getEntry("META-INF/maven/org.xerial/sqlite-jdbc/VERSION"),
-                    "sqlite-jdbc must retain its runtime version fallback");
+            assertNoBundledSqlite(artifact);
             assertNull(artifact.getEntry("net/neoforged/neoforge/common/NeoForge.class"));
             assertFalse(artifact.stream().anyMatch(entry -> entry.getName().startsWith("org/checkerframework/")));
             assertFalse(artifact.stream().anyMatch(entry -> entry.getName().startsWith("org/jspecify/")),
@@ -70,17 +69,49 @@ public class PackagedArtifactTest {
             assertNull(artifact.getEntry("com/zaxxer/hikari/HikariDataSource.class"));
             assertNull(artifact.getEntry("com/tcoded/folialib/FoliaLib.class"));
             assertFalse(artifact.stream().anyMatch(entry -> entry.getName().contains("/bouncycastle/")));
-            assertNotNull(artifact.getEntry("org/sqlite/native/Linux/x86_64/libsqlitejdbc.so"),
-                    "The common Linux x86_64 SQLite runtime must remain available offline");
-            assertFalse(artifact.stream().anyMatch(entry -> !entry.isDirectory()
-                    && entry.getName().startsWith("org/sqlite/native/")
-                    && !entry.getName().startsWith("org/sqlite/native/Linux/x86_64/")),
-                    "Only the common offline SQLite native may be embedded");
+
         }
         long artifactBytes = Files.size(artifactPath);
         warnIfArtifactExceedsSizeTarget(artifactBytes, System.out);
-        System.out.printf("VotingPlugin downloadable artifact: %,d bytes; duplicate Rhino, external crypto and uncommon SQLite natives absent%n",
+        System.out.printf("VotingPlugin downloadable artifact: %,d bytes; duplicate Rhino, external crypto and all SQLite JDBC payloads absent%n",
                 Files.size(artifactPath));
+    }
+
+    private static boolean sqlitePayload(String name) {
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.startsWith("org/sqlite/") || lower.contains("/org/sqlite/")
+                || lower.startsWith("meta-inf/maven/org.xerial/sqlite-jdbc/")
+                || lower.endsWith("/sqlite/jdbc.class") || lower.endsWith("/sqlitejdbcloader.class")
+                || lower.endsWith("/libsqlitejdbc.so") || lower.endsWith("/libsqlitejdbc.dylib")
+                || lower.endsWith("/sqlitejdbc.dll")
+                || (lower.endsWith(".jar") && lower.contains("sqlite"));
+    }
+
+    private static void assertNoBundledSqlite(JarFile artifact) throws Exception {
+        for (var entry : java.util.Collections.list(artifact.entries())) {
+            assertFalse(sqlitePayload(entry.getName()), "SQLite payload must not be bundled: " + entry.getName());
+            if (entry.isDirectory()) continue;
+            if (entry.getName().equals("META-INF/services/java.sql.Driver")) {
+                try (var stream = artifact.getInputStream(entry)) {
+                    assertFalse(new String(stream.readAllBytes(), StandardCharsets.UTF_8).contains("org.sqlite.JDBC"),
+                            "SQLite service providers belong to the external runtime");
+                }
+            }
+            if (entry.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".jar")) {
+                try (var nested = new java.util.zip.ZipInputStream(artifact.getInputStream(entry))) {
+                    for (var child = nested.getNextEntry(); child != null; child = nested.getNextEntry()) {
+                        assertFalse(sqlitePayload(child.getName()), "Nested SQLite payload: " + entry.getName()
+                                + "!/" + child.getName());
+                        assertFalse(child.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".jar"),
+                                "Nested archives must be explicitly reviewed rather than conceal dependencies");
+                        if (child.getName().equals("META-INF/services/java.sql.Driver")) {
+                            assertFalse(new String(nested.readAllBytes(), StandardCharsets.UTF_8)
+                                    .contains("org.sqlite.JDBC"), "Nested SQLite JDBC service provider");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -105,15 +136,35 @@ public class PackagedArtifactTest {
     }
 
     @Test
-    void packagedNeoForgeRuntimeStartsAndClosesWithoutTestDependencies(@TempDir Path directory) throws Exception {
+    void packagedNeoForgeRuntimeStartsWithExternalSqliteOnly(@TempDir Path directory) throws Exception {
         URL jar = packagedJar().toUri().toURL();
         URL platformSlf4j = org.slf4j.Logger.class.getProtectionDomain().getCodeSource().getLocation();
-        try (URLClassLoader loader = new URLClassLoader(new URL[] { jar, platformSlf4j },
+        URL externalDriver = org.sqlite.JDBC.class.getProtectionDomain().getCodeSource().getLocation();
+        assertFalse(jar.equals(externalDriver));
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { jar, platformSlf4j, externalDriver },
                 ClassLoader.getPlatformClassLoader())) {
+            Class<?> driver = Class.forName("org.sqlite.JDBC", false, loader);
+            assertEquals(externalDriver, driver.getProtectionDomain().getCodeSource().getLocation());
             Class<?> runtime = Class.forName("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", true, loader);
             try (AutoCloseable instance = (AutoCloseable) runtime.getMethod("start", Path.class).invoke(null, directory)) {
                 assertTrue(Files.isRegularFile(directory.resolve("VotingPlugin.db")));
             }
+        }
+    }
+
+    @Test
+    void packagedNeoForgeWithoutSqliteFailsBeforeDatabaseCreation(@TempDir Path directory) throws Exception {
+        URL jar = packagedJar().toUri().toURL();
+        URL platformSlf4j = org.slf4j.Logger.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { jar, platformSlf4j },
+                ClassLoader.getPlatformClassLoader())) {
+            assertThrows(ClassNotFoundException.class, () -> Class.forName("org.sqlite.JDBC", false, loader));
+            Class<?> runtime = Class.forName("com.bencodez.votingplugin.neoforge.NeoForgeRuntime", true, loader);
+            var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> runtime.getMethod("start", Path.class).invoke(null, directory));
+            assertTrue(failure.getCause() instanceof java.io.IOException);
+            assertTrue(failure.getCause().getMessage().contains("SQLite JDBC is unavailable"));
+            assertFalse(Files.exists(directory.resolve("VotingPlugin.db")));
         }
     }
 
