@@ -107,7 +107,6 @@ import com.bencodez.votingplugin.proxy.control.HostedControlManager;
 import com.bencodez.votingplugin.util.BoundedScheduledExecutor;
 import com.bencodez.votingplugin.util.BukkitCompletionScheduler;
 import com.bencodez.votingplugin.util.ControlCredentialFile.PendingAutoEnrollment;
-import com.bencodez.votingplugin.util.SqliteNativeLibrary;
 import com.bencodez.votingplugin.rewards.VotingPluginRewardRegistrar;
 import com.bencodez.votingplugin.servicesites.ServiceSiteHandler;
 import com.bencodez.votingplugin.signs.Signs;
@@ -2153,8 +2152,13 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 
 		setupFiles();
 		if ("SQLITE".equalsIgnoreCase(configFile.getData().getString("DataStorage", "SQLITE"))) {
-			try { SqliteNativeLibrary.ensureAvailable(getDataFolder().toPath().resolve("libraries")); }
-			catch (IOException failure) { throw new IllegalStateException("Could not prepare the SQLite native library", failure); }
+			try {
+				// Use the platform driver (or optional MySQLDriver plugin), as in 7.1.1.
+				Class.forName("org.sqlite.JDBC", false, VotingPluginMain.class.getClassLoader());
+			} catch (ClassNotFoundException | LinkageError failure) {
+				throw new IllegalStateException("SQLite JDBC is unavailable. Use a server-provided driver "
+						+ "or install a compatible MySQLDriver plugin and restart; no storage type was changed.", failure);
+			}
 		}
 
 		loadVoteSites();
