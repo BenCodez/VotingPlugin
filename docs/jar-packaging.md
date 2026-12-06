@@ -13,8 +13,8 @@ downloadable plugin does not bundle Bouncy Castle.
 
 The package phase runs `PackagedArtifactTest` after shading. It opens the actual
 downloadable JAR, checks plugin resources and required relocated classes, and
-rejects duplicate Rhino, raw Hikari/Folia, external crypto providers, uncommon
-SQLite native targets, and Checker Framework annotations. It creates both
+rejects duplicate Rhino, raw Hikari/Folia, external crypto providers, all
+SQLite JDBC classes and native targets, and Checker Framework annotations. It creates both
 server and client TLS identities from the packaged JDK-only implementation.
 
 The universal plugin JAR is not a multi-release archive. Shade inputs are
@@ -22,26 +22,28 @@ filtered to omit `META-INF/versions/**` entries that are never selected
 without a `Multi-Release: true` manifest; package tests enforce this
 contract. Compile-time-only `org/jspecify/**` annotations are also omitted,
 but real service descriptors, platform entry points, relocated Rhino,
-database drivers, and the common Linux SQLite native remain packaged.
+and required runtime resources remain packaged.
 These are small conservative optimizations, not removal of supported features.
 
-SQLite keeps the Linux x86_64 native in the plugin for offline startup on the
-common server platform. When SQLite is selected on another supported target,
-VotingPlugin downloads the pinned `sqlite-jdbc` 3.53.4.0 artifact, verifies its
-SHA-256 digest, extracts only that target's native into the plugin data folder,
-loads it, and restores the JVM-wide Xerial loader properties. MySQL installations
-and Linux x86_64 SQLite installations do not make this request.
+## External SQLite JDBC ownership
 
-For an offline Windows, macOS, ARM, musl, or FreeBSD installation, pre-provision
-the official `sqlite-jdbc-3.53.4.0.jar` as
-`<VotingPlugin data directory>/libraries/sqlite-jdbc-3.53.4.0.jar`. Its SHA-256
-must be `bcb1f51e36f940867e83342f9efbf5968ac44a6bef4d397bb4af7b17b45cd2fb`;
-VotingPlugin rejects any other content and then extracts only the current
-platform's native without network access. Operators that already provision a
-native may instead set both `org.sqlite.lib.path` and `org.sqlite.lib.name` as
-JVM properties. Extracted natives use a unique load directory so a replacement
-plugin classloader never reuses the prior classloader's JNI path; stale copies
-are removed on a best-effort basis.
+VotingPlugin does not ship SQLite JDBC classes, native libraries, or nested
+SQLite driver JARs in any distribution. Its Maven SQLite dependency is test-only.
+The package checks reject bundled SQLite payloads and dangling JDBC services.
+
+Bukkit/Spigot/Paper/Folia use the platform's compatible JDBC driver, as in 7.1.1.
+If the platform lacks one, an optional MySQLDriver plugin can supply the driver
+once a compatible version is released and installed before VotingPlugin starts.
+Do not require MySQLDriver on platforms that already supply SQLite. Proxy SQL
+configuration continues to use its existing network database drivers.
+
+NeoForge requires a loader-visible external SQLite JDBC runtime. A plain Bukkit
+plugin JAR is not a NeoForge mod. Loader-specific provider packaging and actual
+server acceptance are required before shipping or claiming mod-loader support.
+Do not install a runtime download into a running server, silently switch storage
+types, or manually copy SQLite native files to a shared JVM library directory.
+The isolated package test exercises the runtime with an external JDBC dependency
+and verifies failure before database creation when that dependency is absent.
 
 The package-phase test reports a prominent warning when the downloadable artifact
 exceeds the 10 MiB size target. Size alone does not fail the build; dependency
