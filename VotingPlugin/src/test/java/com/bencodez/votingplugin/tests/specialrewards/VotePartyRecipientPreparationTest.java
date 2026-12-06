@@ -983,4 +983,53 @@ class VotePartyRecipientPreparationTest {
         verify(rewards, never()).giveReward(any(), any(), anyString(), any());
     }
 
+    @Test void resetCancelsTheForcedHeadDuringItsRetryGap() {
+        when(config.getVotePartyUserVotesRequired()).thenReturn(0);
+        when(mysql.getRowsQuery()).thenReturn(null);
+        party.giveRewards(user, true); drain();
+        party.reset(true); drain();
+        party.addTotal(user); party.addVotePlayer(user); drain();
+        when(mysql.getRowsQuery()).thenReturn(new ArrayList<>());
+        recoveryPulse(); drain();
+        assertEquals(1, party.getTotalVotes()); assertEquals(1, personal.get());
+        verify(mysql).getRowsQuery();
+        verify(rewards, never()).giveReward(any(), any(), anyString(), any());
+    }
+    @Test void ordinaryVoteCannotRestartFailedForceBeforeItsRecoveryPulse() {
+        party.setTotalVotes(0); when(mysql.getRowsQuery()).thenReturn(null);
+        party.giveRewards(user, true); drain();
+        party.vote(user, true, false, true); drain();
+        verify(mysql).getRowsQuery();
+        assertEquals(1, party.getTotalVotes());
+        when(mysql.getRowsQuery()).thenReturn(new ArrayList<>());
+        recoveryPulse(); drain();
+        verify(mysql, times(2)).getRowsQuery();
+        assertEquals(1, personal.get(), "the waiting vote must survive the older force");
+    }
+    @Test void forcedRetryKeepsItsReservedCohortAcrossNewVotes() {
+        when(config.isVotePartyGiveAllPlayers()).thenReturn(false);
+        when(config.getVotePartyUserVotesRequired()).thenReturn(0);
+        doThrow(new IllegalStateException("synthetic load failure")).when(users).getVotingPluginUser(ID, true);
+        party.giveRewards(user, true); drain();
+        var second = anotherUser("00000000-0000-0000-0000-000000000456");
+        party.addTotal(second); party.addVotePlayer(second); drain();
+        doReturn(user).when(users).getVotingPluginUser(ID, true);
+        recoveryPulse(); drain();
+        verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
+        verify(rewards, never()).giveReward(eq(second), any(), anyString(), any());
+        assertEquals(1, counts.get(second.getUUID()).get()); assertEquals(4, party.getTotalVotes());
+    }
+    @Test void automaticRetryKeepsVotesReceivedAfterTheFailedAttempt() {
+        when(config.isVotePartyGiveAllPlayers()).thenReturn(false);
+        when(config.getVotePartyUserVotesRequired()).thenReturn(0);
+        doThrow(new IllegalStateException("synthetic load failure")).when(users).getVotingPluginUser(ID, true);
+        party.check(user, false); drain();
+        var second = anotherUser("00000000-0000-0000-0000-000000000456");
+        doReturn(user).when(users).getVotingPluginUser(ID, true);
+        party.vote(second, true, false, true); drain();
+        verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
+        verify(rewards, never()).giveReward(eq(second), any(), anyString(), any());
+        assertEquals(1, counts.get(second.getUUID()).get()); assertEquals(1, party.getTotalVotes());
+    }
+
 }

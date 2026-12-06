@@ -35,7 +35,7 @@ public class VoteParty implements Listener {
 	private final java.util.List<String> contributions = new ArrayList<>();
 	private java.util.List<String> historicalVoters;
 	private Preparation preparation;
-	private final java.util.ArrayDeque<Boolean> forcedRequests = new java.util.ArrayDeque<>();
+	private final java.util.ArrayDeque<ForcedRequest> forcedRequests = new java.util.ArrayDeque<>();
 	// Coalesce automatic checks while busy; ResetCount=false must not create a self-triggering loop.
 	private boolean automaticPending, automaticForce;
 	private final List<Reminder> automaticReminders = new ArrayList<>();
@@ -63,7 +63,7 @@ public class VoteParty implements Listener {
 		String id = user.getUUID();
 		synchronized (this) {
 			setTotalVotes(getTotalVotes() + 1);
-			if (preparation != null || !contributions.isEmpty()) contributions.add(id);
+			if (historicalVoters != null || preparation != null || !contributions.isEmpty()) contributions.add(id);
 		}
 		user.setVotePartyVotes(user.getVotePartyVotes() + 1);
 		plugin.getPlaceholders().onVotePartyUpdate();
@@ -488,12 +488,21 @@ public class VoteParty implements Listener {
 	}
 
 	private synchronized void invalidatePreparation() {
-		generation++;
-		if (preparation != null && !preparation.committed) {
-			if (!preparation.automatic) forcedRequests.removeFirst();
-			finishPreparation(preparation);
-		}
+		generation++; automaticPending = false; automaticReminders.clear();
+		forcedRequests.removeIf(request -> request.generation != generation);
+		if (preparation != null && !preparation.committed) finishPreparation(preparation);
+		stopRecoveryIfIdle();
 		contributions.clear(); historicalVoters = null;
+	}
+
+	/** Retry/cancellation and the reserved cohort belong to the request, including between attempts. */
+	private static final class ForcedRequest {
+		final boolean force;
+		final long generation;
+		boolean retryPending;
+		int cut;
+		List<String> voters;
+		ForcedRequest(boolean force, long generation) { this.force = force; this.generation = generation; }
 	}
 
 	private static final class Preparation {
@@ -505,6 +514,7 @@ public class VoteParty implements Listener {
 		final List<Reminder> reminders = new ArrayList<>();
 		final org.bukkit.configuration.file.FileConfiguration configuration;
 		final long generation;
+		final ForcedRequest request;
 		final int required, minimum, increase, cut;
 		final boolean automatic, reset, all, onlineOnly, force, firstToday;
 		final java.util.List<String> voters;
@@ -513,15 +523,21 @@ public class VoteParty implements Listener {
 			var config = party.plugin.getSpecialRewardsConfig();
 			configuration = config.getData();
 			generation = party.generation; required = party.getVotesRequired();
+			request = automatic ? null : party.forcedRequests.peekFirst();
 			minimum = config.getVotePartyUserVotesRequired(); increase = config.getVotePartyIncreaseVotesRequired();
 			this.automatic = automatic; reset = config.isVotePartyResetCount();
 			all = config.isVotePartyGiveAllPlayers(); onlineOnly = config.isVotePartyGiveOnlinePlayersOnly();
 			this.force = force; firstToday = !party.plugin.getServerData().isLastVotePartySameDay();
-			cut = automatic && reset ? Math.min(party.contributions.size(), Math.max(0,
-					required - Math.max(0, party.getTotalVotes() - party.contributions.size()))) : party.contributions.size();
-			if (party.historicalVoters == null) party.historicalVoters = new ArrayList<>(party.getVotedUsers());
-			var cohort = new java.util.LinkedHashSet<>(party.historicalVoters);
-			cohort.addAll(party.contributions.subList(0, cut)); voters = java.util.List.copyOf(cohort);
+			if (request != null && request.voters != null) {
+				cut = request.cut; voters = request.voters;
+			} else {
+				cut = automatic && reset ? Math.min(party.contributions.size(), Math.max(0,
+						required - Math.max(0, party.getTotalVotes() - party.contributions.size()))) : party.contributions.size();
+				if (party.historicalVoters == null) party.historicalVoters = new ArrayList<>(party.getVotedUsers());
+				var cohort = new java.util.LinkedHashSet<>(party.historicalVoters);
+				cohort.addAll(party.contributions.subList(0, cut)); voters = java.util.List.copyOf(cohort);
+				if (request != null) { request.cut = cut; request.voters = voters; }
+			}
 			owner = party.sharedManager().sharedNativeUserStorageOwner();
 		}
 	}
@@ -549,7 +565,9 @@ public class VoteParty implements Listener {
 
 	private boolean allowed(Preparation next) {
 		var config = plugin.getSpecialRewardsConfig();
-		return preparation == next && generation == next.generation && config.getData() == next.configuration && policyLoaded(next) && sharedManager() != null
+		return preparation == next && generation == next.generation
+				&& (next.request == null || forcedRequests.peekFirst() == next.request && next.request.generation == generation)
+				&& config.getData() == next.configuration && policyLoaded(next) && sharedManager() != null
 				&& sharedManager().sharedNativeUserStorageOwner() == next.owner && getVotesRequired() == next.required
 				&& config.getVotePartyUserVotesRequired() == next.minimum && config.isVotePartyGiveAllPlayers() == next.all
 				&& config.isVotePartyGiveOnlinePlayersOnly() == next.onlineOnly
@@ -561,7 +579,7 @@ public class VoteParty implements Listener {
 		if (automatic && preparation == null && forcedRequests.isEmpty() && !automaticPending
 				&& !automaticEligible(getVotesRequired())) return;
 		if (automatic) { automaticPending = true; automaticForce = force; }
-		else forcedRequests.addLast(force);
+		else forcedRequests.addLast(new ForcedRequest(force, generation));
 		ensureRecoveryPulse();
 		drainPendingRequests();
 	}
@@ -606,7 +624,7 @@ public class VoteParty implements Listener {
 				synchronized (this) { next = preparation; }
 				if (next != null) resumeStorageContinuation(next);
 				synchronized (this) {
-					drainPendingRequests(); next = preparation;
+					drainPendingRequests(next == null); next = preparation;
 					if (next != null && !next.started && (next.task == null || next.task.isCancelled())) submitPreparation(next);
 					stopRecoveryIfIdle();
 				}
@@ -657,6 +675,7 @@ public class VoteParty implements Listener {
 	private synchronized void finishPreparation(Preparation next) {
 		if (preparation != next) return;
 		preparation = null;
+		if (next.request != null && !next.committed) next.request.retryPending = true;
 		int shift = (next.debited ? next.required : 0) + next.requiredDelta;
 		for (Reminder reminder : next.reminders) {
 			Reminder decided = reminder.shift(shift);
@@ -671,10 +690,13 @@ public class VoteParty implements Listener {
 		}
 	}
 
-	private synchronized void drainPendingRequests() {
+	private synchronized void drainPendingRequests() { drainPendingRequests(false); }
+
+	private synchronized void drainPendingRequests(boolean recovery) {
 		if (preparation != null) return;
 		if (!forcedRequests.isEmpty()) {
-			startPreparation(false, forcedRequests.peekFirst());
+			ForcedRequest request = forcedRequests.peekFirst();
+			if (!request.retryPending || recovery) startPreparation(false, request.force);
 		} else if (automaticPending) {
 			if (automaticEligible(getVotesRequired())) startPreparation(true, automaticForce);
 			if (preparation != null || !automaticEligible(getVotesRequired())) {
