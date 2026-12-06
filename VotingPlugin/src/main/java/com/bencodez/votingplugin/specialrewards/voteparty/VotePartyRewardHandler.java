@@ -63,17 +63,38 @@ public final class VotePartyRewardHandler {
 		}
 	}
 
+	/** Detached configuration for one prepared cohort; capture outside the party monitor. */
+	record PreparedEffects(org.bukkit.configuration.file.YamlConfiguration data, String path, int required,
+			String broadcast, java.util.List<String> commands, java.util.List<String> randomCommands) { }
+
+	PreparedEffects captureEffects() {
+		var config = plugin.getSpecialRewardsConfig();
+		var data = new org.bukkit.configuration.file.YamlConfiguration();
+		try { data.loadFromString(config.getData().saveToString()); }
+		catch (org.bukkit.configuration.InvalidConfigurationException invalid) {
+			throw new IllegalStateException("VoteParty reward snapshot invalid", invalid);
+		}
+		return new PreparedEffects(data, config.getVotePartyRewardsPath(), config.getVotePartyVotesRequired(),
+				config.getVotePartyBroadcast(), java.util.List.copyOf(config.getVotePartyGlobalCommands()),
+				java.util.List.copyOf(config.getVotePartyGlobalRandomCommand()));
+	}
+
 	/** The caller owns the global scheduler; all recipient storage was prepared beforehand. */
-	void givePreparedRewards(java.util.List<VotingPluginUser> recipients, boolean forceBungee, boolean firstToday) {
-		MiscUtils.getInstance().broadcast(plugin.getSpecialRewardsConfig().getVotePartyBroadcast());
-		dispatchGlobalCommands(voteParty.getRandomPlayerName());
+	void givePreparedRewards(java.util.List<VotingPluginUser> recipients, boolean forceBungee, boolean firstToday,
+			boolean onlineOnly, PreparedEffects effects) {
+		MiscUtils.getInstance().broadcast(effects.broadcast());
+		dispatchGlobalCommands(voteParty.getRandomPlayerName(), effects.commands(), effects.randomCommands());
 		for (VotingPluginUser user : recipients) {
-			Runnable reward = () -> givePreparedReward(user, user.isOnline(), forceBungee, firstToday);
+			Consumer<Boolean> send = online -> {
+				if (!onlineOnly || online) new RewardBuilder(effects.data(), effects.path()).setOnline(online)
+						.withPlaceHolder("VotesRequired", "" + effects.required())
+						.withPlaceHolder("FirstVotePartyToday", "" + firstToday).setServer(forceBungee).send(user);
+			};
+			Runnable reward = () -> send.accept(user.isOnline());
 			Player player = Bukkit.getPlayer(user.getJavaUUID());
 			if (player == null) reward.run();
 			else com.bencodez.votingplugin.util.BukkitCompletionScheduler.run(plugin, player, reward,
-					() -> givePreparedReward(user, false, forceBungee, firstToday),
-					() -> plugin.getLogger().warning("VoteParty recipient scheduler unavailable"));
+					() -> send.accept(false), () -> plugin.getLogger().warning("VoteParty recipient scheduler unavailable"));
 		}
 	}
 
@@ -89,13 +110,18 @@ public final class VotePartyRewardHandler {
 	}
 
 	private void dispatchGlobalCommands(String randomPlayer) {
-		for (String command : plugin.getSpecialRewardsConfig().getVotePartyGlobalCommands()) {
+		dispatchGlobalCommands(randomPlayer, plugin.getSpecialRewardsConfig().getVotePartyGlobalCommands(),
+				plugin.getSpecialRewardsConfig().getVotePartyGlobalRandomCommand());
+	}
+
+	private void dispatchGlobalCommands(String randomPlayer, java.util.List<String> commands,
+			java.util.List<String> randomCommands) {
+		for (String command : commands) {
 			plugin.getBukkitScheduler().runTask(plugin,
 					() -> Bukkit.getServer().dispatchCommand(Bukkit.getConsoleSender(),
 							PlaceholderUtils.replacePlaceHolder(command, "randomonlineplayer", randomPlayer)));
 		}
 
-		ArrayList<String> randomCommands = plugin.getSpecialRewardsConfig().getVotePartyGlobalRandomCommand();
 		if (!randomCommands.isEmpty()) {
 			plugin.getBukkitScheduler().runTask(plugin, () -> Bukkit.getServer().dispatchCommand(Bukkit.getConsoleSender(),
 					PlaceholderUtils.replacePlaceHolder(

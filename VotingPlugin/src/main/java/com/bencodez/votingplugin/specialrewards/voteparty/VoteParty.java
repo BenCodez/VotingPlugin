@@ -488,18 +488,25 @@ public class VoteParty implements Listener {
 		var manager = sharedManager();
 		Preparation next;
 		synchronized (this) {
-			if (preparation != null) { if (!automatic) forcedRequests.addLast(force); return; }
+			if (!automatic) forcedRequests.addLast(force);
+			if (preparation != null) return;
+			if (!forcedRequests.isEmpty()) { force = forcedRequests.removeFirst(); automatic = false; }
 			next = new Preparation(this, automatic, force); preparation = next;
 			if (!allowed(next)) { preparation = null; return; }
 		}
 		next.callback = () -> {
 			try {
 				synchronized (this) { if (!plugin.isEnabled() || !allowed(next)) { finishPreparation(next); return; } }
-				if (automatic) {
+				if (next.automatic) {
 					VotePartyEvent event = new VotePartyEvent(); Bukkit.getPluginManager().callEvent(event);
 					if (event.isCancelled()) {
 						synchronized (this) {
-							if (allowed(next) && next.reset) state.setTotalVotes(getTotalVotes() - next.required);
+							if (allowed(next) && next.reset) {
+								state.setTotalVotes(getTotalVotes() - next.required);
+								// The threshold was consumed, but cancelled voters keep their personal eligibility.
+								historicalVoters.addAll(contributions.subList(0, next.cut));
+								contributions.subList(0, next.cut).clear();
+							}
 							finishPreparation(next);
 						}
 						return;
@@ -513,7 +520,9 @@ public class VoteParty implements Listener {
 		try { next.retry = plugin.getTimer().scheduleWithFixedDelay(() -> {
 			try { runOnStorageWorker(manager, () -> {
 				synchronized (this) {
-					if (preparation != next || !plugin.isEnabled()) return;
+					if (!plugin.isEnabled()) return;
+					if (preparation == null && !forcedRequests.isEmpty()) drainForcedRequests();
+					if (preparation != next) { if (next.retry != null) next.retry.cancel(false); return; }
 					if (!next.started && (next.task == null || next.task.isCancelled())) submitPreparation(next);
 				}
 			}); } catch (RuntimeException rejected) { /* Retain the same attempt for the next pulse. */ }
@@ -539,13 +548,16 @@ public class VoteParty implements Listener {
 	private synchronized void finishPreparation(Preparation next) {
 		if (preparation != next) return;
 		preparation = null;
-		if (next.retry != null) next.retry.cancel(false);
+		if (next.retry != null && forcedRequests.isEmpty()) next.retry.cancel(false);
 		var manager = sharedManager();
 		if (manager != null && !forcedRequests.isEmpty()) {
-			boolean force = forcedRequests.removeFirst();
-			try { runOnStorageWorker(manager, () -> beginPreparation(false, force)); }
-			catch (RuntimeException rejected) { forcedRequests.addFirst(force); }
+			try { runOnStorageWorker(manager, this::drainForcedRequests); }
+			catch (RuntimeException rejected) { /* The existing pulse still owns the pending requests. */ }
 		}
+	}
+
+	private synchronized void drainForcedRequests() {
+		if (preparation == null && !forcedRequests.isEmpty()) beginPreparation(true, false);
 	}
 
 	private void prepareRecipients(Preparation next, java.util.List<String> online,
@@ -574,6 +586,7 @@ public class VoteParty implements Listener {
 				}
 				return null;
 			});
+			var effects = rewardHandler.captureEffects();
 			manager.runStorageMaintenance(() -> {
 				// Maintenance retired the earlier snapshots; finish ALL detached loads before consuming the party.
 				var prepared = new java.util.LinkedHashMap<String, VotingPluginUser>();
@@ -606,7 +619,7 @@ public class VoteParty implements Listener {
 
 			synchronized (this) {
 				next.callback = () -> {
-					try { rewardHandler.givePreparedRewards(recipients, next.force, next.firstToday); }
+					try { rewardHandler.givePreparedRewards(recipients, next.force, next.firstToday, next.onlineOnly, effects); }
 					finally {
 						finishPreparation(next);
 						if (next.automatic && next.reset && next.required > 0) check(null, next.force);
