@@ -756,4 +756,146 @@ class VotePartyRecipientPreparationTest {
         verify(broadcaster).broadcast("retained broadcast");
     }
 
+    @Test void asynchronousPartyEventUsesTheStorageWorkerProviderContract() {
+        doAnswer(c -> {
+            var event = (com.bencodez.votingplugin.events.VotePartyEvent)c.getArgument(0);
+            assertTrue(event.isAsynchronous());
+            if (!worker) throw new IllegalStateException("asynchronous event on platform thread");
+            assertFalse(Thread.holdsLock(party), "event listeners must not run under party admission");
+            return null;
+        }).when(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
+        party.check(user, false); drain();
+        assertEquals(0, party.getTotalVotes());
+        verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
+    }
+    @Test void emptyPrimaryCommandsRetainLegacyAndLoadedRandomFallbacks() {
+        rewardData.set("VoteParty.GlobalCommands", List.of());
+        rewardData.set("VoteParty.Commands", List.of("legacy-command"));
+        rewardData.set("VoteParty.GlobalRandomCommand", List.of());
+        when(config.getVotePartyGlobalCommands()).thenReturn(new ArrayList<>(List.of("legacy-command")));
+        when(config.getVotePartyGlobalRandomCommand()).thenReturn(new ArrayList<>(List.of("retained-random")));
+        var server = plugin.getServer(); var console = mock(org.bukkit.command.ConsoleCommandSender.class);
+        bukkit.when(Bukkit::getServer).thenReturn(server);
+        bukkit.when(Bukkit::getConsoleSender).thenReturn(console);
+        party.check(user, false); drain();
+        verify(server).dispatchCommand(console, "legacy-command");
+        verify(server).dispatchCommand(console, "retained-random");
+    }
+    @Test void overlappingVotesKeepDistinctImmutableReminderDecisions() {
+        party.setTotalVotes(2);
+        when(user.getPlayerName()).thenReturn("SyntheticVoter");
+        var second = anotherUser("00000000-0000-0000-0000-000000000456");
+        when(second.getPlayerName()).thenReturn("SecondSynthetic");
+        when(config.getVotePartyVoteReminderAtVotes()).thenReturn(new ArrayList<>(List.of(2, 3)));
+        when(config.getVotePartyVoteReminderBroadcast()).thenReturn("needed-%votesrequired% %player%");
+        party.vote(user, true, false, true); party.vote(second, true, false, true); drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("needed-3 SyntheticVoter");
+        verify(broadcaster).broadcast("needed-2 SecondSynthetic");
+        verify(broadcaster, never()).broadcast("needed-2 SyntheticVoter");
+    }
+
+    @Test @SuppressWarnings({"unchecked", "rawtypes"})
+    void reminderVanishLookupRunsOnlyOnTheEntityOwner() {
+        party.setTotalVotes(2);
+        when(user.getPlayerName()).thenReturn("SyntheticVoter");
+        when(config.getVotePartyVoteReminderAtVotes()).thenReturn(new ArrayList<>(List.of(3)));
+        when(config.getVotePartyVoteReminderBroadcast()).thenReturn("needed-%votesrequired%");
+        var player = mock(Player.class); when(player.getUniqueId()).thenReturn(ID);
+        bukkit.when(() -> Bukkit.getPlayer(ID)).thenReturn(player);
+        var owned = new java.util.concurrent.atomic.AtomicBoolean();
+        when(user.isVanished()).thenAnswer(c -> {
+            assertTrue(owned.get(), "vanish lookup must use entity ownership, not storage/global owner"); return false;
+        });
+        var scheduler = plugin.getBukkitScheduler().getFoliaLib().getImpl();
+        when(scheduler.runAtEntityWithFallback(eq(player), any(), any(Runnable.class))).thenAnswer(c -> {
+            java.util.concurrent.CompletableFuture result = new java.util.concurrent.CompletableFuture();
+            java.util.function.Consumer callback = c.getArgument(1);
+            platform.add(() -> {
+                owned.set(true);
+                try { callback.accept(null); } finally { owned.set(false); }
+                result.complete(com.bencodez.votingplugin.tests.util.EntityTaskResultTestCompat.success().join());
+            });
+            return result;
+        });
+        party.vote(user, true, false, true); drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("needed-3");
+    }
+    @Test void belowThresholdAdmissionDoesNotCopyTheHistoricalCohort() {
+        party.setTotalVotes(2);
+        var original = fileRoot.getConfigurationSection("VotingPlugin");
+        var guarded = mock(org.bukkit.configuration.ConfigurationSection.class,
+                org.mockito.AdditionalAnswers.delegatesTo(original));
+        doAnswer(c -> { throw new AssertionError("below-threshold check copied the historical cohort"); })
+                .when(guarded).getStringList("VoteParty.Voted");
+        when(server.getData()).thenReturn(guarded);
+        party.check(user, false); drain();
+        verify(mysql, never()).getRowsQuery();
+    }
+    @Test void remindersFollowTheirOwnConsecutivePartyBoundary() {
+        party.setTotalVotes(2);
+        when(config.getVotePartyVoteReminderAtVotes()).thenReturn(new ArrayList<>(List.of(1, 2, 3)));
+        when(config.getVotePartyVoteReminderBroadcast()).thenReturn("needed-%votesrequired% %player%");
+        when(user.getPlayerName()).thenReturn("FirstSynthetic");
+        var second = anotherUser("00000000-0000-0000-0000-000000000456");
+        var third = anotherUser("00000000-0000-0000-0000-000000000789");
+        var fourth = anotherUser("00000000-0000-0000-0000-000000000abc");
+        when(second.getPlayerName()).thenReturn("SecondSynthetic");
+        when(third.getPlayerName()).thenReturn("ThirdSynthetic");
+        when(fourth.getPlayerName()).thenReturn("FourthSynthetic");
+        for (var voter : List.of(user, second, third, fourth)) party.vote(voter, true, false, true);
+        drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("needed-3 FirstSynthetic");
+        verify(broadcaster).broadcast("needed-2 SecondSynthetic");
+        verify(broadcaster).broadcast("needed-1 ThirdSynthetic");
+        verify(broadcaster).broadcast("needed-3 FourthSynthetic");
+        assertEquals(0, party.getTotalVotes());
+    }
+
+    private void distinctReminderNames() {
+        when(user.getPlayerName()).thenReturn("FirstSynthetic");
+        when(config.getVotePartyVoteReminderAtVotes()).thenReturn(new ArrayList<>(List.of(2, 3, 5, 6)));
+        when(config.getVotePartyVoteReminderBroadcast()).thenReturn("needed-%votesrequired% %player%");
+    }
+    @Test void manualPreparationDoesNotConsumeThePendingAutomaticReminder() {
+        party.setTotalVotes(2); distinctReminderNames();
+        party.giveRewards(user, false); party.vote(user, true, false, true); drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("needed-3 FirstSynthetic");
+        assertEquals(0, party.getTotalVotes());
+    }
+    @Test void laterVoteAfterCommitCannotChangeAnEarlierReminder() {
+        party.setTotalVotes(2); distinctReminderNames();
+        var second = anotherUser("00000000-0000-0000-0000-000000000456");
+        when(second.getPlayerName()).thenReturn("SecondSynthetic");
+        party.vote(user, true, false, true);
+        worker = true; try { storage.remove().run(); } finally { worker = false; }
+        platform.remove().run();
+        worker = true; try { while (!storage.isEmpty()) storage.remove().run(); } finally { worker = false; }
+        assertEquals(0, party.getTotalVotes());
+        party.vote(second, true, false, true);
+        worker = true; try { while (!storage.isEmpty()) storage.remove().run(); } finally { worker = false; }
+        drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("needed-3 FirstSynthetic");
+        verify(broadcaster).broadcast("needed-2 SecondSynthetic");
+        verify(broadcaster, never()).broadcast("needed-2 FirstSynthetic");
+    }
+    @Test void confirmedThresholdIncreaseIsReflectedInEachWaitingReminder() {
+        party.setTotalVotes(2); distinctReminderNames();
+        when(config.getVotePartyIncreaseVotesRequired()).thenReturn(3);
+        var extra = new AtomicInteger();
+        when(server.getVotePartyExtraRequired()).thenAnswer(c -> extra.get());
+        doAnswer(c -> { extra.set(c.getArgument(0)); return null; }).when(server).setVotePartyExtraRequired(anyInt());
+        var second = anotherUser("00000000-0000-0000-0000-000000000456");
+        when(second.getPlayerName()).thenReturn("SecondSynthetic");
+        party.vote(user, true, false, true); party.vote(second, true, false, true); drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("needed-6 FirstSynthetic");
+        verify(broadcaster).broadcast("needed-5 SecondSynthetic");
+        assertEquals(1, party.getTotalVotes()); assertEquals(6, party.getVotesRequired());
+    }
+
 }

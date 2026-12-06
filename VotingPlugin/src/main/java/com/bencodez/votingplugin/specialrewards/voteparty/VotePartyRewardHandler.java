@@ -75,13 +75,15 @@ public final class VotePartyRewardHandler {
 			throw new IllegalStateException("VoteParty reward snapshot invalid", invalid);
 		}
 		var rewards = source.getConfigurationSection("VoteParty.Rewards");
+		var commands = source.getStringList("VoteParty.GlobalCommands");
+		if (commands.isEmpty()) commands = source.getStringList("VoteParty.Commands");
+		if (commands.isEmpty()) commands = config.getVotePartyGlobalCommands();
+		var random = source.getStringList("VoteParty.GlobalRandomCommand");
+		if (random.isEmpty()) random = config.getVotePartyGlobalRandomCommand();
 		return new PreparedEffects(data, rewards == null ? "VoteParty.Rewards" : rewards.getCurrentPath(),
 				source.getInt("VoteParty.VotesRequired", config.getVotePartyVotesRequired()),
 				source.getString("VoteParty.Broadcast", config.getVotePartyBroadcast()),
-				java.util.List.copyOf(source.contains("VoteParty.GlobalCommands") ? source.getStringList("VoteParty.GlobalCommands")
-						: source.contains("VoteParty.Commands") ? source.getStringList("VoteParty.Commands") : config.getVotePartyGlobalCommands()),
-				java.util.List.copyOf(source.contains("VoteParty.GlobalRandomCommand")
-						? source.getStringList("VoteParty.GlobalRandomCommand") : config.getVotePartyGlobalRandomCommand()));
+				java.util.List.copyOf(commands), java.util.List.copyOf(random));
 	}
 
 	/** The caller owns the global scheduler; all recipient storage was prepared beforehand. */

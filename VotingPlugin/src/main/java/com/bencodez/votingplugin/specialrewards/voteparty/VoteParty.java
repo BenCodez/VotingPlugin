@@ -38,6 +38,7 @@ public class VoteParty implements Listener {
 	private final java.util.ArrayDeque<Boolean> forcedRequests = new java.util.ArrayDeque<>();
 	// Coalesce automatic checks while busy; ResetCount=false must not create a self-triggering loop.
 	private boolean automaticPending, automaticForce;
+	private final List<Reminder> automaticReminders = new ArrayList<>();
 
 	/**
 	 * Constructs a new VoteParty.
@@ -417,17 +418,49 @@ public class VoteParty implements Listener {
 				if (plugin.getSpecialRewardsConfig().isVotePartyCountOfflineVotes() || onlineAtVoteTime) {
 					addTotal(user);
 					addVotePlayer(user);
+					Reminder reminder = sharedManager() == null ? null : captureReminder(user);
 					check(user, forceBungee);
-					boolean deferred;
-					synchronized (this) {
-						deferred = preparation != null;
-						if (deferred) preparation.reminders.add(user);
+					if (reminder == null) checkVoteReminder(user);
+					else synchronized (this) {
+						if (preparation != null && preparation.automatic && !preparation.committed) preparation.reminders.add(reminder);
+						else if (automaticPending) automaticReminders.add(reminder);
+						else sendReminder(reminder);
 					}
-					if (!deferred) checkVoteReminder(user);
 				}
 			}
 		}
 	}
+	private record Reminder(VotingPluginUser user, java.util.UUID uuid, String name, int needed,
+			List<Integer> at, String broadcast, List<String> commands) {
+		Reminder shift(int votes) { return new Reminder(user, uuid, name, needed + votes, at, broadcast, commands); }
+	}
+
+	private Reminder captureReminder(VotingPluginUser user) {
+		var config = plugin.getSpecialRewardsConfig();
+		return new Reminder(user, user.getJavaUUID(), user.getPlayerName(), getNeededVotes(),
+				List.copyOf(config.getVotePartyVoteReminderAtVotes()), config.getVotePartyVoteReminderBroadcast(),
+				List.copyOf(config.getVotePartyVoteReminderCommands()));
+	}
+
+	private void sendReminder(Reminder reminder) {
+		if (!reminder.at().contains(reminder.needed())) return;
+		Runnable emit = () -> {
+			var placeholders = new HashMap<String, String>();
+			placeholders.put("player", reminder.name()); placeholders.put("votesrequired", "" + reminder.needed());
+			for (int at : reminder.at()) if (at == reminder.needed()) {
+				MiscUtils.getInstance().broadcast(PlaceholderUtils.replacePlaceHolder(reminder.broadcast(), placeholders));
+				MiscUtils.getInstance().executeConsoleCommands(new ArrayList<>(reminder.commands()), placeholders, false);
+			}
+		};
+		Runnable rejected = () -> plugin.getLogger().warning("VoteParty reminder scheduler unavailable");
+		com.bencodez.votingplugin.util.BukkitCompletionScheduler.run(plugin, null, () -> {
+			Player player = Bukkit.getPlayer(reminder.uuid());
+			if (player == null) emit.run();
+			else com.bencodez.votingplugin.util.BukkitCompletionScheduler.run(plugin, player,
+					() -> { if (!reminder.user().isVanished()) emit.run(); }, emit, rejected);
+		}, rejected);
+	}
+
 	private com.bencodez.advancedcore.api.user.usercache.UserDataManager sharedManager() {
 		var manager = plugin.getUserManager().getDataManager();
 		var owner = manager == null ? null : manager.sharedNativeUserStorageOwner();
@@ -456,12 +489,12 @@ public class VoteParty implements Listener {
 	}
 
 	private static final class Preparation {
-		boolean committed, started;
+		boolean committed, started, debited;
 		long submission;
 		com.bencodez.simpleapi.folialib.wrapper.task.WrappedTask task;
 		java.util.concurrent.ScheduledFuture<?> retry;
 		Runnable callback, workerContinuation;
-		final List<VotingPluginUser> reminders = new ArrayList<>();
+		final List<Reminder> reminders = new ArrayList<>();
 		final org.bukkit.configuration.file.FileConfiguration configuration;
 		final long generation;
 		final int required, minimum, increase, cut;
@@ -499,6 +532,13 @@ public class VoteParty implements Listener {
 				&& source.getBoolean("VoteParty.OnlyOncePerWeek", config.isVotePartyOnlyOncePerWeek()) == config.isVotePartyOnlyOncePerWeek();
 	}
 
+	private boolean automaticEligible(int required) {
+		var config = plugin.getSpecialRewardsConfig();
+		return config.isVotePartyEnabled() && getTotalVotes() >= required
+				&& (!config.isVotePartyOnlyOncePerDay() || !plugin.getServerData().isLastVotePartySameDay())
+				&& (!config.isVotePartyOnlyOncePerWeek() || !plugin.getServerData().isLastVotePartySameWeek());
+	}
+
 	private boolean allowed(Preparation next) {
 		var config = plugin.getSpecialRewardsConfig();
 		return preparation == next && generation == next.generation && config.getData() == next.configuration && policyLoaded(next) && sharedManager() != null
@@ -506,9 +546,7 @@ public class VoteParty implements Listener {
 				&& config.getVotePartyUserVotesRequired() == next.minimum && config.isVotePartyGiveAllPlayers() == next.all
 				&& config.isVotePartyGiveOnlinePlayersOnly() == next.onlineOnly
 				&& config.isVotePartyResetCount() == next.reset && config.getVotePartyIncreaseVotesRequired() == next.increase
-				&& (!next.automatic || config.isVotePartyEnabled() && getTotalVotes() >= next.required
-						&& (!config.isVotePartyOnlyOncePerDay() || !plugin.getServerData().isLastVotePartySameDay())
-						&& (!config.isVotePartyOnlyOncePerWeek() || !plugin.getServerData().isLastVotePartySameWeek()));
+				&& (!next.automatic || automaticEligible(next.required));
 	}
 
 	private synchronized void beginPreparation(boolean automatic, boolean force) {
@@ -521,32 +559,14 @@ public class VoteParty implements Listener {
 		var manager = sharedManager();
 		Preparation next;
 		synchronized (this) {
+			if (manager == null || automatic && !automaticEligible(getVotesRequired())) return;
 			next = new Preparation(this, automatic, force); preparation = next;
 			if (!allowed(next)) { preparation = null; return; }
 		}
 		next.callback = () -> {
 			try {
 				synchronized (this) { if (!plugin.isEnabled() || !allowed(next)) { finishPreparation(next); return; } }
-				if (next.automatic) {
-					VotePartyEvent event = new VotePartyEvent(); Bukkit.getPluginManager().callEvent(event);
-					if (event.isCancelled()) {
-						continueOnStorageWorker(next, manager, () -> {
-							synchronized (this) {
-								if (allowed(next) && next.reset) {
-									state.setTotalVotes(getTotalVotes() - next.required);
-									// Consume only the global threshold; cancelled voters retain personal eligibility.
-									historicalVoters.addAll(contributions.subList(0, next.cut));
-									contributions.subList(0, next.cut).clear();
-									if (next.required > 0 && getTotalVotes() >= getVotesRequired()) {
-										requestSuffixCheck(next.force);
-									}
-								}
-								finishPreparation(next);
-							}
-						});
-						return;
-					}
-				}
+
 				var online = Bukkit.getOnlinePlayers().stream().map(p -> p.getUniqueId().toString()).toList();
 				continueOnStorageWorker(next, manager, () -> prepareRecipients(next, online, manager));
 			} catch (RuntimeException failure) { finishPreparation(next); }
@@ -604,10 +624,11 @@ public class VoteParty implements Listener {
 	private synchronized void finishPreparation(Preparation next) {
 		if (preparation != next) return;
 		preparation = null;
-		if (!next.reminders.isEmpty()) {
-			var reminders = List.copyOf(next.reminders);
-			try { plugin.getBukkitScheduler().runTask(plugin, () -> reminders.forEach(this::checkVoteReminder)); }
-			catch (RuntimeException rejected) { plugin.getLogger().warning("VoteParty reminder scheduler unavailable"); }
+		int shift = next.debited ? next.required + (next.committed ? Math.max(0, next.increase) : 0) : 0;
+		for (Reminder reminder : next.reminders) {
+			Reminder decided = reminder.shift(shift);
+			if (shift > 0 && automaticPending && decided.needed() <= 0) automaticReminders.add(decided);
+			else sendReminder(decided);
 		}
 		if (next.retry != null && forcedRequests.isEmpty() && !automaticPending) next.retry.cancel(false);
 		var manager = sharedManager();
@@ -622,13 +643,33 @@ public class VoteParty implements Listener {
 		if (!forcedRequests.isEmpty()) startPreparation(false, forcedRequests.removeFirst());
 		else if (automaticPending) {
 			boolean force = automaticForce; automaticPending = false;
+			var reminders = List.copyOf(automaticReminders); automaticReminders.clear();
 			startPreparation(true, force);
+			if (preparation != null) preparation.reminders.addAll(reminders);
+			else reminders.forEach(this::sendReminder);
 		}
 	}
 
 	private void prepareRecipients(Preparation next, java.util.List<String> online,
 			com.bencodez.advancedcore.api.user.usercache.UserDataManager manager) {
 		try {
+			synchronized (this) { if (!allowed(next)) { finishPreparation(next); return; } }
+			if (next.automatic) {
+				// VotePartyEvent is asynchronous, including on ordinary Bukkit servers.
+				VotePartyEvent event = new VotePartyEvent(); Bukkit.getPluginManager().callEvent(event);
+				if (event.isCancelled()) {
+					synchronized (this) {
+						if (allowed(next) && next.reset) {
+							state.setTotalVotes(getTotalVotes() - next.required); next.debited = true;
+							historicalVoters.addAll(contributions.subList(0, next.cut));
+							contributions.subList(0, next.cut).clear();
+							if (next.required > 0 && getTotalVotes() >= getVotesRequired()) requestSuffixCheck(next.force);
+						}
+						finishPreparation(next);
+					}
+					return;
+				}
+			}
 			var ids = new java.util.LinkedHashSet<String>(next.all ? online : next.voters);
 			if (next.onlineOnly) ids.retainAll(online);
 			else if (next.all) ids.addAll(state.storedRecipients(next.owner));
@@ -669,7 +710,9 @@ public class VoteParty implements Listener {
 					if (!allowed(next)) throw new IllegalStateException("VoteParty preparation invalidated");
 					int extra = next.automatic && next.increase > 0
 							? Math.addExact(plugin.getServerData().getVotePartyExtraRequired(), next.increase) : 0;
-					if (next.automatic && next.reset) state.setTotalVotes(getTotalVotes() - next.required);
+					if (next.automatic && next.reset) {
+						state.setTotalVotes(getTotalVotes() - next.required); next.debited = true;
+					}
 					contributions.subList(0, next.cut).clear(); historicalVoters = new ArrayList<>();
 					state.setVotedUsers(new ArrayList<>(new java.util.LinkedHashSet<>(contributions)));
 					if (next.automatic) {
