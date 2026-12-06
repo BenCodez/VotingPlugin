@@ -94,6 +94,7 @@ class VotePartyRecipientPreparationTest {
         state.set("VoteParty.Total", 3);
         state.set("VoteParty.Voted", List.of(ID.toString()));
         rewardData = new YamlConfiguration();
+        rewardData.set("VoteParty.VotesRequired", 3);
         rewards = mock(RewardHandler.class);
         when(plugin.getUserManager()).thenReturn(core);
         when(core.getDataManager()).thenReturn(manager);
@@ -281,7 +282,7 @@ class VotePartyRecipientPreparationTest {
         verify(rewards).giveReward(eq(user), matchingRewardData(), eq("VoteParty.Rewards"), any(RewardOptions.class));
     }
     private org.bukkit.configuration.file.FileConfiguration matchingRewardData() {
-        return argThat(data -> data != null && data.getValues(true).equals(rewardData.getValues(true)));
+        return argThat(data -> data != null && data.saveToString().equals(rewardData.saveToString()));
     }
     private VotingPluginUser anotherUser(String id) {
         UUID uuid = UUID.fromString(id);
@@ -448,6 +449,7 @@ class VotePartyRecipientPreparationTest {
 
     @Test void zeroThresholdKeepsOnePartyPerExplicitCheckInsteadOfAnAutomaticLoop() {
         when(config.getVotePartyVotesRequired()).thenReturn(0);
+        rewardData.set("VoteParty.VotesRequired", 0);
         party.check(user, false); drain();
         assertEquals(3, party.getTotalVotes());
         verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
@@ -567,6 +569,7 @@ class VotePartyRecipientPreparationTest {
     @Test void committedEffectsKeepTheirConfigurationAcrossReload() {
         rewardData.set("VoteParty.Rewards.Messages", List.of("original reward"));
         when(config.getVotePartyBroadcast()).thenReturn("original broadcast");
+        rewardData.set("VoteParty.Broadcast", "original broadcast");
         startBeforePlatformSnapshot(); platform.remove().run();
         worker = true; try { while (!storage.isEmpty()) storage.remove().run(); } finally { worker = false; }
         assertEquals(0, party.getTotalVotes());
@@ -659,6 +662,98 @@ class VotePartyRecipientPreparationTest {
         when(server.getData()).thenReturn(guarded);
         party.addTotal(user);
         worker = true; try { storage.remove().run(); } finally { worker = false; }
+    }
+
+    @Test void rejectedCancelledContinuationRetriesTheSameEventAndDebit() {
+        startBeforePlatformSnapshot();
+        var rejected = new java.util.concurrent.atomic.AtomicBoolean();
+        doAnswer(c -> {
+            if (!rejected.getAndSet(true)) throw new RejectedExecutionException();
+            storage.add(c.getArgument(0)); return null;
+        }).when(timer).execute(any(Runnable.class));
+        doAnswer(c -> { ((com.bencodez.votingplugin.events.VotePartyEvent)c.getArgument(0)).setCancelled(true); return null; })
+                .when(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
+        drain(); assertEquals(3, party.getTotalVotes());
+        recoveryPulse(); drain();
+        assertEquals(0, party.getTotalVotes(), "the retained cancellation must debit once after worker recovery");
+        assertEquals(3, personal.get());
+        verify(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
+        recoveryPulse(); drain(); assertEquals(0, party.getTotalVotes());
+    }
+    @Test void syntheticSuffixCheckDoesNotReplaceExplicitPendingRouting() {
+        startBeforePlatformSnapshot();
+        for (int n = 0; n < 3; n++) party.addTotal(user);
+        party.check(user, true); drain();
+        var options = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+        verify(rewards, times(2)).giveReward(eq(user), matchingRewardData(), anyString(), options.capture());
+        assertEquals("synthetic-backend", options.getAllValues().get(1).getServer());
+        assertEquals(0, party.getTotalVotes());
+    }
+
+    private void assertTriggeringVoteReminder(boolean cancelled, boolean queryFailure, int expectedNeeded) {
+        party.setTotalVotes(2);
+        when(user.getPlayerName()).thenReturn("SyntheticVoter");
+        when(config.getVotePartyVoteReminderAtVotes()).thenReturn(new ArrayList<>(List.of(0, 3)));
+        when(config.getVotePartyVoteReminderBroadcast()).thenReturn("needed-%votesrequired%");
+        if (cancelled) doAnswer(c -> {
+            ((com.bencodez.votingplugin.events.VotePartyEvent)c.getArgument(0)).setCancelled(true); return null;
+        }).when(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
+        if (queryFailure) when(mysql.getRowsQuery()).thenReturn(null);
+        party.vote(user, true, false, true); drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("needed-" + expectedNeeded);
+        verify(broadcaster, never()).broadcast("needed-" + (expectedNeeded == 0 ? 3 : 0));
+    }
+    @Test void successfulTriggerReminderUsesConfirmedDebitedTotal() {
+        assertTriggeringVoteReminder(false, false, 3);
+    }
+    @Test void cancelledTriggerReminderUsesConfirmedDebitedTotal() {
+        assertTriggeringVoteReminder(true, false, 3);
+    }
+    @Test void failedPreparationReminderUsesUnconsumedTotal() {
+        assertTriggeringVoteReminder(false, true, 0);
+    }
+    @Test void reloadBeforeCommitCannotAttachReplacementEffectsToTheOldCohort() {
+        rewardData.set("VoteParty.Rewards.Messages", List.of("original reward"));
+        startBeforePlatformSnapshot();
+        var replacement = new YamlConfiguration();
+        replacement.set("VoteParty.Rewards.Messages", List.of("replacement reward"));
+        doReturn(replacement).when(config).getData();
+        drain();
+        assertEquals(3, party.getTotalVotes(), "old preparation must be invalidated before debit on config publication change");
+        assertEquals(3, personal.get());
+        verify(rewards, never()).giveReward(any(), any(), anyString(), any());
+    }
+    @Test void effectScalarsAndYamlComeFromOneConfigurationPublication() {
+        rewardData.set("VoteParty.Broadcast", "original broadcast");
+        rewardData.set("VoteParty.Rewards.Messages", List.of("original reward"));
+        when(config.getVotePartyBroadcast()).thenReturn("replacement scalar");
+        party.check(user, false); drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("original broadcast");
+        verify(broadcaster, never()).broadcast("replacement scalar");
+    }
+
+    @Test void inProgressReloadCannotPrepareUsingStaleThresholdFields() {
+        rewardData.set("VoteParty.VotesRequired", 100);
+        party.check(user, false); drain();
+        assertEquals(3, party.getTotalVotes()); assertEquals(3, personal.get());
+        verify(mysql, never()).getRowsQuery();
+        verify(rewards, never()).giveReward(any(), any(), anyString(), any());
+    }
+    @Test void inProgressReloadCannotPrepareUsingStaleEligibilityFields() {
+        rewardData.set("VoteParty.UserVotesRequired", 100);
+        party.check(user, false); drain();
+        assertEquals(3, party.getTotalVotes()); assertEquals(3, personal.get());
+        verify(mysql, never()).getRowsQuery();
+        verify(rewards, never()).giveReward(any(), any(), anyString(), any());
+    }
+
+    @Test void absentEffectFieldsPreserveTheExistingConfiguredFallback() {
+        when(config.getVotePartyBroadcast()).thenReturn("retained broadcast");
+        party.check(user, false); drain();
+        var broadcaster = MiscUtils.getInstance();
+        verify(broadcaster).broadcast("retained broadcast");
     }
 
 }

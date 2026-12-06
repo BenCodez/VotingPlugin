@@ -67,16 +67,21 @@ public final class VotePartyRewardHandler {
 	record PreparedEffects(org.bukkit.configuration.file.YamlConfiguration data, String path, int required,
 			String broadcast, java.util.List<String> commands, java.util.List<String> randomCommands) { }
 
-	PreparedEffects captureEffects() {
+	PreparedEffects captureEffects(org.bukkit.configuration.file.FileConfiguration source) {
 		var config = plugin.getSpecialRewardsConfig();
 		var data = new org.bukkit.configuration.file.YamlConfiguration();
-		try { data.loadFromString(config.getData().saveToString()); }
+		try { data.loadFromString(source.saveToString()); }
 		catch (org.bukkit.configuration.InvalidConfigurationException invalid) {
 			throw new IllegalStateException("VoteParty reward snapshot invalid", invalid);
 		}
-		return new PreparedEffects(data, config.getVotePartyRewardsPath(), config.getVotePartyVotesRequired(),
-				config.getVotePartyBroadcast(), java.util.List.copyOf(config.getVotePartyGlobalCommands()),
-				java.util.List.copyOf(config.getVotePartyGlobalRandomCommand()));
+		var rewards = source.getConfigurationSection("VoteParty.Rewards");
+		return new PreparedEffects(data, rewards == null ? "VoteParty.Rewards" : rewards.getCurrentPath(),
+				source.getInt("VoteParty.VotesRequired", config.getVotePartyVotesRequired()),
+				source.getString("VoteParty.Broadcast", config.getVotePartyBroadcast()),
+				java.util.List.copyOf(source.contains("VoteParty.GlobalCommands") ? source.getStringList("VoteParty.GlobalCommands")
+						: source.contains("VoteParty.Commands") ? source.getStringList("VoteParty.Commands") : config.getVotePartyGlobalCommands()),
+				java.util.List.copyOf(source.contains("VoteParty.GlobalRandomCommand")
+						? source.getStringList("VoteParty.GlobalRandomCommand") : config.getVotePartyGlobalRandomCommand()));
 	}
 
 	/** The caller owns the global scheduler; all recipient storage was prepared beforehand. */
