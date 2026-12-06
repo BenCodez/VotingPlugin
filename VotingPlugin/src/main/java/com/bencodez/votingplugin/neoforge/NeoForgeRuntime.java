@@ -108,12 +108,11 @@ public final class NeoForgeRuntime implements AutoCloseable {
         if (!"SQLITE".equalsIgnoreCase(storageMode)) {
             throw new IOException("NeoForge supports only SQLITE; configured: " + storageMode);
         }
-        // NeoForge needs a loader-visible external JDBC provider; do not download or load a mod at runtime.
         try {
-            Class.forName("org.sqlite.JDBC", false, NeoForgeRuntime.class.getClassLoader());
+            Class.forName("org.sqlite.JDBC", true, NeoForgeRuntime.class.getClassLoader());
         } catch (ClassNotFoundException | LinkageError failure) {
-            throw new IOException("SQLite JDBC is unavailable. Install a compatible NeoForge SQLite provider "
-                    + "and restart the server; VotingPlugin does not bundle SQLite.", failure);
+            throw new IOException("SQLite JDBC is unavailable. Install the MySQLDriver NeoForge mod "
+                    + "in the server's mods directory and restart.", failure);
         }
         SqlUserBackend storage;
         try {

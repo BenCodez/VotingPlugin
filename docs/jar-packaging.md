@@ -37,11 +37,11 @@ once a compatible version is released and installed before VotingPlugin starts.
 Do not require MySQLDriver on platforms that already supply SQLite. Proxy SQL
 configuration continues to use its existing network database drivers.
 
-NeoForge requires a loader-visible external SQLite JDBC runtime. A plain Bukkit
-plugin JAR is not a NeoForge mod. Loader-specific provider packaging and actual
-server acceptance are required before shipping or claiming mod-loader support.
-Do not install a runtime download into a running server, silently switch storage
-types, or manually copy SQLite native files to a shared JVM library directory.
+On NeoForge, VotingPlugin declares an optional dependency on the `mysqldriver` mod
+and checks for SQLite before opening its database. The MySQLDriver `neoforge`
+classifier supplies Xerial through NeoForge Jar-in-Jar discovery. Install that
+artifact in the server's `mods/` directory when the loader lacks a compatible driver.
+Verify the release pair on a dedicated Minecraft 1.21.1 server running Java 21.
 The isolated package test exercises the runtime with an external JDBC dependency
 and verifies failure before database creation when that dependency is absent.
 

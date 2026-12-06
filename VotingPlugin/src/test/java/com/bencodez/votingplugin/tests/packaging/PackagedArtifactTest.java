@@ -17,6 +17,7 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.jar.JarFile;
 import javax.tools.ToolProvider;
 
@@ -37,6 +38,10 @@ public class PackagedArtifactTest {
             String modMetadata = new String(artifact.getInputStream(
                     artifact.getEntry("META-INF/neoforge.mods.toml")).readAllBytes(), StandardCharsets.UTF_8);
             assertTrue(modMetadata.contains("modId=\"votingplugin\""));
+            assertTrue(Arrays.stream(modMetadata.split("\\[\\[")).anyMatch(section ->
+                    section.startsWith("dependencies.votingplugin]]") && section.contains("modId=\"mysqldriver\"")
+                    && section.contains("type=\"optional\"") && section.contains("ordering=\"AFTER\"")
+                    && section.contains("side=\"SERVER\"")), "MySQLDriver must be an optional NeoForge server provider");
             assertFalse(modMetadata.contains("${"), "NeoForge metadata must have a resolved version");
             assertNotNull(artifact.getEntry("com/bencodez/votingplugin/neoforge/NeoForgeVotingPlugin.class"));
             assertNoBundledSqlite(artifact);

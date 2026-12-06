@@ -21,3 +21,10 @@ type="required"
 versionRange="[1.21.1,1.21.2)"
 ordering="NONE"
 side="BOTH"
+
+[[dependencies.votingplugin]]
+modId="mysqldriver"
+type="optional"
+versionRange="[1,)"
+ordering="AFTER"
+side="SERVER"
