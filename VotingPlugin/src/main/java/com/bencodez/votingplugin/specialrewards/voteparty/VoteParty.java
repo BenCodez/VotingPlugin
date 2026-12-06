@@ -36,6 +36,8 @@ public class VoteParty implements Listener {
 	private java.util.List<String> historicalVoters;
 	private Preparation preparation;
 	private final java.util.ArrayDeque<Boolean> forcedRequests = new java.util.ArrayDeque<>();
+	// Coalesce automatic checks while busy; ResetCount=false must not create a self-triggering loop.
+	private boolean automaticPending, automaticForce;
 
 	/**
 	 * Constructs a new VoteParty.
@@ -55,9 +57,12 @@ public class VoteParty implements Listener {
 	 */
 	public void addTotal(VotingPluginUser user) {
 		if (queueShared(() -> addTotal(user))) return;
-		setTotalVotes(getTotalVotes() + 1);
+		String id = user.getUUID();
+		synchronized (this) {
+			setTotalVotes(getTotalVotes() + 1);
+			if (preparation != null || !contributions.isEmpty()) contributions.add(id);
+		}
 		user.setVotePartyVotes(user.getVotePartyVotes() + 1);
-		synchronized (this) { if (preparation != null || !contributions.isEmpty()) contributions.add(user.getUUID()); }
 		plugin.getPlaceholders().onVotePartyUpdate();
 	}
 
@@ -484,13 +489,16 @@ public class VoteParty implements Listener {
 						&& (!config.isVotePartyOnlyOncePerWeek() || !plugin.getServerData().isLastVotePartySameWeek()));
 	}
 
-	private void beginPreparation(boolean automatic, boolean force) {
+	private synchronized void beginPreparation(boolean automatic, boolean force) {
+		if (automatic) { automaticPending = true; automaticForce = force; }
+		else forcedRequests.addLast(force);
+		drainPendingRequests();
+	}
+
+	private void startPreparation(boolean automatic, boolean force) {
 		var manager = sharedManager();
 		Preparation next;
 		synchronized (this) {
-			if (!automatic) forcedRequests.addLast(force);
-			if (preparation != null) return;
-			if (!forcedRequests.isEmpty()) { force = forcedRequests.removeFirst(); automatic = false; }
 			next = new Preparation(this, automatic, force); preparation = next;
 			if (!allowed(next)) { preparation = null; return; }
 		}
@@ -500,15 +508,20 @@ public class VoteParty implements Listener {
 				if (next.automatic) {
 					VotePartyEvent event = new VotePartyEvent(); Bukkit.getPluginManager().callEvent(event);
 					if (event.isCancelled()) {
-						synchronized (this) {
-							if (allowed(next) && next.reset) {
-								state.setTotalVotes(getTotalVotes() - next.required);
-								// The threshold was consumed, but cancelled voters keep their personal eligibility.
-								historicalVoters.addAll(contributions.subList(0, next.cut));
-								contributions.subList(0, next.cut).clear();
+						runOnStorageWorker(manager, () -> {
+							synchronized (this) {
+								if (allowed(next) && next.reset) {
+									state.setTotalVotes(getTotalVotes() - next.required);
+									// Consume only the global threshold; cancelled voters retain personal eligibility.
+									historicalVoters.addAll(contributions.subList(0, next.cut));
+									contributions.subList(0, next.cut).clear();
+									if (next.required > 0 && getTotalVotes() >= getVotesRequired()) {
+										automaticPending = true; automaticForce = next.force;
+									}
+								}
+								finishPreparation(next);
 							}
-							finishPreparation(next);
-						}
+						});
 						return;
 					}
 				}
@@ -521,7 +534,7 @@ public class VoteParty implements Listener {
 			try { runOnStorageWorker(manager, () -> {
 				synchronized (this) {
 					if (!plugin.isEnabled()) return;
-					if (preparation == null && !forcedRequests.isEmpty()) drainForcedRequests();
+					if (preparation == null) drainPendingRequests();
 					if (preparation != next) { if (next.retry != null) next.retry.cancel(false); return; }
 					if (!next.started && (next.task == null || next.task.isCancelled())) submitPreparation(next);
 				}
@@ -548,16 +561,21 @@ public class VoteParty implements Listener {
 	private synchronized void finishPreparation(Preparation next) {
 		if (preparation != next) return;
 		preparation = null;
-		if (next.retry != null && forcedRequests.isEmpty()) next.retry.cancel(false);
+		if (next.retry != null && forcedRequests.isEmpty() && !automaticPending) next.retry.cancel(false);
 		var manager = sharedManager();
-		if (manager != null && !forcedRequests.isEmpty()) {
-			try { runOnStorageWorker(manager, this::drainForcedRequests); }
+		if (manager != null && (!forcedRequests.isEmpty() || automaticPending)) {
+			try { runOnStorageWorker(manager, this::drainPendingRequests); }
 			catch (RuntimeException rejected) { /* The existing pulse still owns the pending requests. */ }
 		}
 	}
 
-	private synchronized void drainForcedRequests() {
-		if (preparation == null && !forcedRequests.isEmpty()) beginPreparation(true, false);
+	private synchronized void drainPendingRequests() {
+		if (preparation != null) return;
+		if (!forcedRequests.isEmpty()) startPreparation(false, forcedRequests.removeFirst());
+		else if (automaticPending) {
+			boolean force = automaticForce; automaticPending = false;
+			startPreparation(true, force);
+		}
 	}
 
 	private void prepareRecipients(Preparation next, java.util.List<String> online,
@@ -621,8 +639,12 @@ public class VoteParty implements Listener {
 				next.callback = () -> {
 					try { rewardHandler.givePreparedRewards(recipients, next.force, next.firstToday, next.onlineOnly, effects); }
 					finally {
-						finishPreparation(next);
-						if (next.automatic && next.reset && next.required > 0) check(null, next.force);
+						synchronized (this) {
+							if (next.automatic && next.reset && next.required > 0) {
+								automaticPending = true; automaticForce = next.force;
+							}
+							finishPreparation(next);
+						}
 					}
 				};
 				next.started = false; next.task = null;

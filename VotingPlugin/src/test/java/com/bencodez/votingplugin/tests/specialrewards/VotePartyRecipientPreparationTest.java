@@ -608,11 +608,57 @@ class VotePartyRecipientPreparationTest {
         for (var next : List.of(second, third)) for (int n = 0; n < 3; n++) {
             party.addTotal(next); party.addVotePlayer(next);
         }
-        drain(); assertEquals(3, party.getTotalVotes());
-        assertEquals(3, counts.get(second.getUUID()).get(), "cancelled party preserves personal eligibility");
-        party.check(user, false); drain();
+        drain();
+        assertEquals(3, eventsSeen.get(), "complete suffix resumes without another vote");
         assertEquals(0, party.getTotalVotes());
         verify(rewards).giveReward(eq(third), matchingRewardData(), anyString(), any(RewardOptions.class));
+    }
+
+    @Test void cancelledAccountingUsesTheOrderedStorageWorker() {
+        doAnswer(c -> {
+            assertTrue(worker, "cancelled accounting must serialize with accepted votes");
+            fileRoot.getConfigurationSection("VotingPlugin").set(c.getArgument(0), c.getArgument(1)); return null;
+        }).when(server).setInt(anyString(), anyInt());
+        doAnswer(c -> { ((com.bencodez.votingplugin.events.VotePartyEvent)c.getArgument(0)).setCancelled(true); return null; })
+                .when(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
+        party.check(user, false); drain(); assertEquals(0, party.getTotalVotes());
+    }
+    @Test void cancellationDrainsAnAlreadyCompleteSuffixWithoutAnotherVote() {
+        var seen = new AtomicInteger();
+        doAnswer(c -> {
+            if (seen.incrementAndGet() == 1)
+                ((com.bencodez.votingplugin.events.VotePartyEvent)c.getArgument(0)).setCancelled(true);
+            return null;
+        }).when(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
+        startBeforePlatformSnapshot();
+        for (int n = 0; n < 3; n++) party.addTotal(user);
+        party.check(user, false); drain();
+        assertEquals(0, party.getTotalVotes()); assertEquals(2, seen.get());
+        verify(rewards).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
+    }
+    @Test void resetDisabledRetainsOneCoalescedCheckDuringPreparationWithoutLooping() {
+        when(config.isVotePartyResetCount()).thenReturn(false);
+        when(config.getVotePartyUserVotesRequired()).thenReturn(0);
+        var seen = new AtomicInteger();
+        doAnswer(c -> { seen.incrementAndGet(); return null; })
+                .when(events).callEvent(any(com.bencodez.votingplugin.events.VotePartyEvent.class));
+        startBeforePlatformSnapshot();
+        party.addTotal(user); party.check(user, false); party.check(user, false);
+        drain();
+        assertEquals(4, party.getTotalVotes()); assertEquals(2, seen.get());
+        verify(rewards, times(2)).giveReward(eq(user), matchingRewardData(), anyString(), any(RewardOptions.class));
+    }
+    @Test void workerCounterReadAndPublicationShareTheMetadataLock() {
+        var current = fileRoot.getConfigurationSection("VotingPlugin");
+        var guarded = mock(org.bukkit.configuration.ConfigurationSection.class,
+                org.mockito.AdditionalAnswers.delegatesTo(current));
+        doAnswer(c -> {
+            assertTrue(Thread.holdsLock(party), "worker counter read must not precede admission lock");
+            return current.getInt(c.getArgument(0));
+        }).when(guarded).getInt("VoteParty.Total");
+        when(server.getData()).thenReturn(guarded);
+        party.addTotal(user);
+        worker = true; try { storage.remove().run(); } finally { worker = false; }
     }
 
 }
