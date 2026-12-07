@@ -143,6 +143,7 @@ public abstract class VotingPluginProxy {
 	private final Set<String> legacyVoteDeliveryServers = ConcurrentHashMap.newKeySet();
 	private final Set<String> rejectedLegacyVoteDeliveries = ConcurrentHashMap.newKeySet();
 	private ReliableVoteDeliveryOutbox reliableVoteDeliveryOutbox;
+	private final Map<String, long[]> outboxRejectionReports = new ConcurrentHashMap<>();
 	private boolean pluginMessageStopped;
 	private boolean pluginMessageBackpressureReported;
 	private long pluginMessageBackpressureReportTime;
@@ -913,6 +914,28 @@ public abstract class VotingPluginProxy {
 	 * journaled until negotiation completes. HTTP exposes its bounded-queue result
 	 * so a vote is never discarded when the queue is full.
 	 */
+	/**
+	 * Logs a rejected outbox admission at most once per server every five minutes. Rejected
+	 * votes stay cached and are retried on every cache pass, so logging each attempt floods the
+	 * console while a backend stays unreachable.
+	 */
+	private void reportOutboxRejection(String server) {
+		long now = System.currentTimeMillis();
+		long[] state = outboxRejectionReports.computeIfAbsent(server.toLowerCase(Locale.ROOT), key -> new long[] { 0L, 0L });
+		long suppressed;
+		synchronized (state) {
+			if (state[0] != 0L && now - state[0] < TimeUnit.MINUTES.toMillis(5)) {
+				state[1]++;
+				return;
+			}
+			suppressed = state[1];
+			state[0] = now;
+			state[1] = 0L;
+		}
+		logSevere("Unable to durably queue vote delivery for " + server + "; the vote stays cached for retry"
+				+ (suppressed > 0 ? " (" + suppressed + " similar rejections in the last 5 minutes)" : ""));
+	}
+
 	protected synchronized boolean sendVoteEnvelopeAccepted(String server, int delay, JsonEnvelope envelope) {
 		return sendVoteEnvelopeAccepted(server, delay, envelope, null);
 	}
@@ -924,7 +947,7 @@ public abstract class VotingPluginProxy {
 		if (reliable || !legacy) {
 			ReliableVoteDeliveryOutbox outbox = reliableVoteDeliveryOutbox;
 			if (outbox == null || !outbox.offer(server, envelope)) {
-				logSevere("Unable to durably queue vote delivery for " + server);
+				reportOutboxRejection(server);
 				return false;
 			}
 			if (!reliable) {
