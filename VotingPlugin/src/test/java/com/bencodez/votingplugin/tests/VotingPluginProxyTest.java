@@ -3546,6 +3546,293 @@ public class VotingPluginProxyTest {
 	}
 
 	@Test
+	void cappedDelayRejectionHasDurableNotificationOwnershipAndDoesNotBlockQueue() throws Exception {
+		votingPluginProxy.setMethod(BungeeMethod.PLUGINMESSAGING);
+		votingPluginProxy.setAvailableServers("Server1");
+		Mockito.when(votingPluginProxy.getConfig().getBungeeManageTotals()).thenReturn(true);
+		Mockito.when(votingPluginProxy.getConfig().getOnlineMode()).thenReturn(true);
+		Mockito.when(proxyMySQL.containsKeyQuery(Mockito.anyString())).thenReturn(true);
+		Mockito.when(proxyMySQL.getExactQuery(Mockito.any())).thenReturn(new java.util.ArrayList<>());
+		VotingPluginProxyTestImpl proxy = Mockito.spy(votingPluginProxy);
+		// Force the reliable outbox admission path with one backend at the actual cap.
+		java.lang.reflect.Field legacy = VotingPluginProxy.class.getDeclaredField("legacyVoteDeliveryServers");
+		legacy.setAccessible(true);
+		((java.util.Set<?>) legacy.get(proxy)).clear();
+		VoteCacheHandler cache = Mockito.mock(VoteCacheHandler.class);
+		java.util.Queue<VoteTimeQueue> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+		Mockito.doReturn(cache).when(proxy).getVoteCacheHandler();
+		Mockito.when(cache.getTimeChangeQueue()).thenReturn(queue);
+		Mockito.when(cache.addTimeVoteToCache(Mockito.any())).thenAnswer(invocation -> queue.add(invocation.getArgument(0)));
+		Mockito.when(cache.updateTimeVote(Mockito.any())).thenReturn(true);
+		Mockito.when(cache.removeTimeVote(Mockito.any())).thenAnswer(invocation -> queue.remove(invocation.getArgument(0)));
+		Mockito.doReturn(false, true).when(proxy).checkVoteDelay(Mockito.anyString(), Mockito.anyString(),
+				Mockito.anyString(), Mockito.any(), Mockito.anyBoolean());
+		java.util.UUID id = java.util.UUID.randomUUID();
+		String playerId = java.util.UUID.randomUUID().toString();
+
+		com.bencodez.votingplugin.tests.proxy.ReliableVoteDeliveryOutboxAccess outbox =
+				new com.bencodez.votingplugin.tests.proxy.ReliableVoteDeliveryOutboxAccess(temporaryDirectory.resolve("delay-outbox.dat"));
+		int cap = com.bencodez.votingplugin.tests.proxy.ReliableVoteDeliveryOutboxAccess.MAX_ENTRIES_PER_SERVER;
+		java.util.UUID first = new java.util.UUID(1L, 0L);
+		for (int i = 0; i < cap; i++) {
+			assertTrue(outbox.offer("Server1", VotingPluginWire.vote("Player", playerId, "Service", 100L,
+					true, true, "", new java.util.UUID(1L, i), false, false, 1, 1)));
+		}
+		java.lang.reflect.Field field = VotingPluginProxy.class.getDeclaredField("reliableVoteDeliveryOutbox");
+		field.setAccessible(true);
+		field.set(proxy, outbox.delegate());
+		java.util.concurrent.ScheduledExecutorService scheduler = Mockito.mock(java.util.concurrent.ScheduledExecutorService.class);
+		proxy.setSchedulerForTest(scheduler);
+		proxy.vote("Player", "Service", true, false, 0, null, playerId, id);
+		org.mockito.ArgumentCaptor<Runnable> scheduled = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+		verify(scheduler).schedule(scheduled.capture(), Mockito.eq(5L), Mockito.eq(java.util.concurrent.TimeUnit.SECONDS));
+		VoteTimeQueue rejected = queue.remove();
+		assertTrue(rejected.isDelayRejected());
+		assertEquals(id, rejected.getVoteId());
+		assertFalse(rejected.hasPendingHttpBroadcastDeliveryIds());
+
+		// Reconstruct exactly the persisted notification-only marker (SQL/JSON use this codec).
+		VoteTimeQueue restored = new VoteTimeQueue(id, rejected.getName(), rejected.getService(),
+				rejected.getTime(), false, java.util.Set.of(), java.util.Set.of(), rejected.getTotals(), false,
+				rejected.getUuid(), VoteTimeQueue.decodeHttpBroadcastDeliveryIds(rejected.encodeHttpBroadcastDeliveryIds()));
+		assertTrue(restored.isDelayRejected());
+		queue.add(restored);
+		VoteTimeQueue later = new VoteTimeQueue(java.util.UUID.randomUUID(), "OtherPlayer", "Service", 101L);
+		later.setProcessed(true);
+		queue.add(later);
+		// A live notification retry must not prematurely replay the ordinary rollover queue.
+		scheduled.getValue().run();
+		assertTrue(queue.contains(restored));
+		assertTrue(queue.contains(later));
+		proxy.processQueue();
+		assertTrue(queue.contains(restored));
+		assertFalse(queue.contains(later));
+
+		assertTrue(outbox.acknowledgeCompletion("Server1", first, VotingPluginWire.SUB_VOTE));
+		assertTrue(outbox.acknowledgeReceiptRelease("Server1", first, VotingPluginWire.SUB_VOTE));
+		proxy.processQueue();
+		assertTrue(queue.isEmpty());
+		assertTrue(outbox.find("Server1", id, VotingPluginWire.SUB_VOTE_DELAY_REJECTED).isPresent());
+		assertEquals(cap, outbox.size());
+		verify(proxy).checkVoteDelay(Mockito.anyString(), Mockito.anyString(), Mockito.anyString(), Mockito.any(),
+				Mockito.anyBoolean());
+		verify(proxy, never()).addVoteParty();
+	}
+
+	@Test
+	void rejectionDecisionSurvivesLiveRetryAndShutdownSnapshotWhenCacheWriteFails() throws Exception {
+		votingPluginProxy.setMethod(BungeeMethod.PLUGINMESSAGING);
+		Mockito.when(votingPluginProxy.getConfig().getBungeeManageTotals()).thenReturn(true);
+		Mockito.when(votingPluginProxy.getConfig().getOnlineMode()).thenReturn(true);
+		Mockito.when(proxyMySQL.containsKeyQuery(Mockito.anyString())).thenReturn(true);
+		Mockito.when(proxyMySQL.getExactQuery(Mockito.any())).thenReturn(new java.util.ArrayList<>());
+		VotingPluginProxyTestImpl proxy = Mockito.spy(votingPluginProxy);
+		java.lang.reflect.Field legacy = VotingPluginProxy.class.getDeclaredField("legacyVoteDeliveryServers");
+		legacy.setAccessible(true);
+		((java.util.Set<?>) legacy.get(proxy)).clear();
+		VoteCacheHandler cache = Mockito.mock(VoteCacheHandler.class);
+		Mockito.doReturn(cache).when(proxy).getVoteCacheHandler();
+		Mockito.when(cache.getTimeChangeQueue()).thenReturn(new java.util.concurrent.ConcurrentLinkedQueue<>());
+		Mockito.when(cache.addTimeVoteToCache(Mockito.any())).thenReturn(false);
+		Mockito.doReturn(false, true).when(proxy).checkVoteDelay(Mockito.anyString(), Mockito.anyString(),
+				Mockito.anyString(), Mockito.any(), Mockito.anyBoolean());
+		java.util.UUID id = java.util.UUID.randomUUID();
+		String playerId = java.util.UUID.randomUUID().toString();
+		assertThrows(VotingPluginProxy.VoteRetryException.class,
+				() -> proxy.vote("Player", "Service", true, false, 0, null, playerId, id));
+		VoteTimeQueue snapshot = proxy.snapshotIncomingVoteForRestart(new PendingIncomingVote(id, "Player", "Service", 100L));
+		assertTrue(snapshot.isDelayRejected());
+		assertEquals(playerId, snapshot.getUuid());
+
+		com.bencodez.votingplugin.tests.proxy.ReliableVoteDeliveryOutboxAccess outbox =
+				new com.bencodez.votingplugin.tests.proxy.ReliableVoteDeliveryOutboxAccess(temporaryDirectory.resolve("retry-outbox.dat"));
+		java.lang.reflect.Field field = VotingPluginProxy.class.getDeclaredField("reliableVoteDeliveryOutbox");
+		field.setAccessible(true);
+		field.set(proxy, outbox.delegate());
+		proxy.vote("Player", "Service", true, false, 0, null, playerId, id);
+		assertTrue(outbox.find("Server1", id, VotingPluginWire.SUB_VOTE_DELAY_REJECTED).isPresent());
+		verify(proxy).checkVoteDelay(Mockito.anyString(), Mockito.anyString(), Mockito.anyString(), Mockito.any(),
+				Mockito.anyBoolean());
+		verify(proxy, never()).addVoteParty();
+	}
+
+	@TestFactory
+	java.util.stream.Stream<DynamicTest> rejectedLiveRetryTransfersOnlyToDurableOwner() {
+		return java.util.stream.Stream.of("journal", "new cache row", "existing cache row", "blocked notification")
+				.map(owner -> DynamicTest.dynamicTest(owner, () -> {
+					VotingPluginProxyTestImpl original = new VotingPluginProxyTestImpl();
+					original.setMethod(BungeeMethod.PLUGINMESSAGING);
+					original.setProxyMySQL(proxyMySQL);
+					Mockito.when(original.getConfig().getBungeeManageTotals()).thenReturn(true);
+					Mockito.when(original.getConfig().getOnlineMode()).thenReturn(true);
+					Mockito.when(proxyMySQL.containsKeyQuery(Mockito.anyString())).thenReturn(true);
+					Mockito.when(proxyMySQL.getExactQuery(Mockito.any())).thenReturn(new java.util.ArrayList<>());
+					VotingPluginProxyTestImpl proxy = Mockito.spy(original);
+					VoteCacheHandler cache = Mockito.mock(VoteCacheHandler.class);
+					java.util.Queue<VoteTimeQueue> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+					Mockito.doReturn(cache).when(proxy).getVoteCacheHandler();
+					Mockito.when(cache.getTimeChangeQueue()).thenReturn(queue);
+					Mockito.when(cache.addTimeVoteToCache(Mockito.any())).thenReturn(false);
+					Mockito.doReturn(false, true).when(proxy).checkVoteDelay(Mockito.anyString(), Mockito.anyString(),
+							Mockito.anyString(), Mockito.any(), Mockito.anyBoolean());
+					java.util.UUID id = java.util.UUID.randomUUID();
+					String playerId = java.util.UUID.randomUUID().toString();
+					PendingIncomingVote incoming = new PendingIncomingVote(id, "Player", "Service", 100L);
+					assertThrows(VotingPluginProxy.VoteRetryException.class,
+							() -> proxy.vote("Player", "Service", true, false, 0, null, playerId, id));
+					assertTrue(proxy.snapshotIncomingVoteForRestart(incoming).isDelayRejected());
+					assertFalse(proxy.retainIncomingVoteForRestart(incoming));
+					assertThrows(IllegalStateException.class, proxy::prepareForRuntimeReplacement);
+
+					if ("journal".equals(owner)) {
+						proxy.confirmEmergencyDelayRejectionsRetained(java.util.List.of(
+								new VoteTimeQueue(id, "Player", "Service", 100L)));
+						assertTrue(proxy.snapshotIncomingVoteForRestart(incoming).isDelayRejected());
+						com.bencodez.votingplugin.proxy.PendingIncomingVoteJournal journal =
+								new com.bencodez.votingplugin.proxy.PendingIncomingVoteJournal(
+										temporaryDirectory.resolve("rejected-lifecycle"));
+						journal.merge(java.util.List.of(proxy.snapshotIncomingVoteForRestart(incoming)));
+						java.util.List<VoteTimeQueue> retained = journal.load();
+						assertTrue(retained.get(0).isDelayRejected());
+						proxy.confirmEmergencyDelayRejectionsRetained(retained);
+					} else if ("new cache row".equals(owner)) {
+						Mockito.when(cache.addTimeVoteToCache(Mockito.any())).thenAnswer(
+								invocation -> queue.add(invocation.getArgument(0)));
+						assertTrue(proxy.retainIncomingVoteForRestart(incoming));
+						assertTrue(queue.element().isDelayRejected());
+					} else {
+						VoteTimeQueue retained = proxy.snapshotIncomingVoteForRestart(incoming);
+						queue.add(retained);
+						Mockito.when(cache.updateTimeVote(retained)).thenReturn(false, true);
+						if ("existing cache row".equals(owner)) {
+							assertFalse(proxy.retainIncomingVoteForRestart(incoming));
+							assertTrue(proxy.snapshotIncomingVoteForRestart(incoming).isDelayRejected());
+							assertTrue(proxy.retainIncomingVoteForRestart(incoming));
+						} else {
+							assertThrows(VotingPluginProxy.VoteRetryException.class,
+									() -> proxy.vote("Player", "Service", true, false, 0, null, playerId, id));
+							assertTrue(proxy.snapshotIncomingVoteForRestart(incoming).isDelayRejected());
+							proxy.vote("Player", "Service", true, false, 0, null, playerId, id);
+						}
+						assertTrue(queue.contains(retained));
+						assertTrue(retained.isDelayRejected());
+						assertFalse(retained.isDeliveryStateDirty());
+					}
+					assertFalse(proxy.snapshotIncomingVoteForRestart(incoming).isDelayRejected());
+					org.junit.jupiter.api.Assertions.assertDoesNotThrow(proxy::prepareForRuntimeReplacement);
+					verify(proxy, never()).addVoteParty();
+					verify(proxy).checkVoteDelay(Mockito.anyString(), Mockito.anyString(),
+							Mockito.anyString(), Mockito.any(), Mockito.anyBoolean());
+				}));
+	}
+
+	@Test
+	void processedRejectedRowWithOldBroadcastIdsIsCleanedWithoutSending() {
+		VoteCacheHandler cache = Mockito.mock(VoteCacheHandler.class);
+		java.util.Queue<VoteTimeQueue> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+		VoteTimeQueue rejection = new VoteTimeQueue(java.util.UUID.randomUUID(), "Player", "Service", 100L);
+		rejection.markDelayRejected();
+		rejection.setHttpBroadcastDeliveryId("backend-a", java.util.UUID.randomUUID().toString());
+		rejection.setProcessed(true);
+		rejection.setDeliveryStateDirty(false);
+		queue.add(rejection);
+		Mockito.when(cache.getTimeChangeQueue()).thenReturn(queue);
+		Mockito.when(cache.updateTimeVote(rejection)).thenReturn(true);
+		Mockito.when(cache.removeTimeVote(rejection)).thenAnswer(invocation -> queue.remove(rejection));
+		VotingPluginProxyTestImpl proxy = Mockito.spy(votingPluginProxy);
+		Mockito.doReturn(cache).when(proxy).getVoteCacheHandler();
+		proxy.processQueue();
+		assertTrue(queue.isEmpty());
+		assertFalse(rejection.hasPendingHttpBroadcastDeliveryIds());
+		assertTrue(rejection.isDelayRejected());
+		verify(cache).updateTimeVote(rejection);
+		verify(proxy, never()).addVoteParty();
+	}
+
+	@Test
+	void dirtyExistingRejectionIsPersistedAtShutdownEvenWithoutLiveRetry() {
+		VoteCacheHandler cache = Mockito.mock(VoteCacheHandler.class);
+		java.util.Queue<VoteTimeQueue> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+		VoteTimeQueue rejection = new VoteTimeQueue(java.util.UUID.randomUUID(), "Player", "Service", 100L);
+		rejection.setTimedVoteCacheRowId(42);
+		rejection.markDelayRejected();
+		queue.add(rejection);
+		Mockito.when(cache.getTimeChangeQueue()).thenReturn(queue);
+		Mockito.when(cache.updateTimeVote(rejection)).thenReturn(false, true);
+		VotingPluginProxyTestImpl proxy = Mockito.spy(votingPluginProxy);
+		Mockito.doReturn(cache).when(proxy).getVoteCacheHandler();
+		proxy.onDisable(false);
+		assertFalse(rejection.isDeliveryStateDirty());
+		assertTrue(rejection.isDelayRejected());
+		verify(cache, Mockito.atLeast(2)).updateTimeVote(rejection);
+		verify(proxy, never()).addVoteParty();
+	}
+
+	@Test
+	void fullLiveRetryMapDoesNotEvaluateFreshDelayDecision() throws Exception {
+		VotingPluginProxyTestImpl proxy = Mockito.spy(votingPluginProxy);
+		VoteCacheHandler cache = Mockito.mock(VoteCacheHandler.class);
+		Mockito.doReturn(cache).when(proxy).getVoteCacheHandler();
+		Mockito.when(cache.getTimeChangeQueue()).thenReturn(new java.util.concurrent.ConcurrentLinkedQueue<>());
+		Mockito.when(proxy.getConfig().getBungeeManageTotals()).thenReturn(true);
+		Mockito.when(proxy.getConfig().getOnlineMode()).thenReturn(true);
+		Mockito.when(proxyMySQL.containsKeyQuery(Mockito.anyString())).thenReturn(true);
+		Mockito.when(proxyMySQL.getExactQuery(Mockito.any())).thenReturn(new java.util.ArrayList<>());
+		java.lang.reflect.Field limit = VotingPluginProxy.class.getDeclaredField("MAX_LIVE_VOTE_RETRIES");
+		limit.setAccessible(true);
+		java.lang.reflect.Field retries = VotingPluginProxy.class.getDeclaredField("liveVoteRetries");
+		retries.setAccessible(true);
+		@SuppressWarnings("unchecked")
+		java.util.Map<java.util.UUID, Object> map = (java.util.Map<java.util.UUID, Object>) retries.get(proxy);
+		for (int i = 0; i < limit.getInt(null); i++) map.put(new java.util.UUID(1L, i), null);
+		assertThrows(VotingPluginProxy.VoteRetryException.class,
+				() -> proxy.vote("Player", "Service", true, false, 0, null,
+						java.util.UUID.randomUUID().toString(), java.util.UUID.randomUUID()));
+		verify(proxy, never()).checkVoteDelay(Mockito.anyString(), Mockito.anyString(),
+				Mockito.anyString(), Mockito.any(), Mockito.anyBoolean());
+	}
+
+	@Test
+	void completedDeferredReceiptRetrySettlesWithoutReplayingVote() throws Exception {
+		VoteCacheHandler cache = Mockito.mock(VoteCacheHandler.class);
+		java.util.Queue<VoteTimeQueue> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+		Mockito.when(cache.getTimeChangeQueue()).thenReturn(queue);
+		VotingPluginProxyTestImpl proxy = Mockito.spy(votingPluginProxy);
+		Mockito.doReturn(cache).when(proxy).getVoteCacheHandler();
+		java.util.UUID id = java.util.UUID.randomUUID();
+		String playerId = java.util.UUID.randomUUID().toString();
+		// A primary-side rejection was durably deferred, but binding its receiver receipt failed.
+		Mockito.when(proxy.getConfig().getBungeeManageTotals()).thenReturn(true);
+		Mockito.when(proxy.getConfig().getOnlineMode()).thenReturn(true);
+		Mockito.when(proxyMySQL.containsKeyQuery(Mockito.anyString())).thenReturn(true);
+		Mockito.when(proxyMySQL.getExactQuery(Mockito.any())).thenReturn(new java.util.ArrayList<>());
+		Mockito.doReturn(false).when(proxy).checkVoteDelay(Mockito.anyString(), Mockito.anyString(),
+				Mockito.anyString(), Mockito.any(), Mockito.anyBoolean());
+		proxy.setMethod(BungeeMethod.PLUGINMESSAGING);
+		java.lang.reflect.Field legacy = VotingPluginProxy.class.getDeclaredField("legacyVoteDeliveryServers");
+		legacy.setAccessible(true);
+		((java.util.Set<?>) legacy.get(proxy)).clear();
+		Mockito.when(cache.addTimeVoteToCache(Mockito.any())).thenAnswer(invocation -> queue.add(invocation.getArgument(0)));
+		Mockito.when(cache.updateTimeVote(Mockito.any())).thenReturn(false);
+		java.lang.reflect.Method receive = VotingPluginProxy.class.getDeclaredMethod("receiveMultiProxyVote",
+				String.class, String.class, boolean.class, boolean.class, long.class,
+				com.bencodez.votingplugin.proxy.VoteTotalsSnapshot.class, String.class, java.util.UUID.class, String.class);
+		receive.setAccessible(true);
+		ReflectiveAccess.invoke(receive, proxy, new Object[]{"Player", "Service", true, false, 100L, null, playerId, id, "origin"});
+		java.lang.reflect.Field retries = VotingPluginProxy.class.getDeclaredField("multiProxyVoteRetries");
+		retries.setAccessible(true);
+		java.util.Map<?, ?> pending = (java.util.Map<?, ?>) retries.get(proxy);
+		assertTrue(pending.containsKey(id));
+		assertTrue(queue.element().isDelayRejected());
+		queue.clear();
+		Mockito.when(cache.hasMultiProxyVoteCompletion(id)).thenReturn(true);
+		// The completion tombstone proves the queue already settled.
+		((Runnable) pending.get(id)).run();
+		assertFalse(pending.containsKey(id));
+		verify(proxy, never()).addVoteParty();
+	}
+
+	@Test
 	void acceptedTimeChangeVoteReservesItsDelaySlot() {
 		VoteCacheHandler voteCache = Mockito.mock(VoteCacheHandler.class);
 		java.util.Queue<VoteTimeQueue> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -3562,6 +3849,8 @@ public class VotingPluginProxyTest {
 
 		assertFalse(spyProxy.checkVoteDelay("player-uuid", "Player", "Service", new java.util.ArrayList<>(), true));
 		assertTrue(spyProxy.checkVoteDelay("player-uuid", "Player", "Service", new java.util.ArrayList<>(), false));
+		queue.peek().markDelayRejected();
+		assertTrue(spyProxy.checkVoteDelay("player-uuid", "Player", "Service", new java.util.ArrayList<>(), true));
 	}
 
 	@Test
