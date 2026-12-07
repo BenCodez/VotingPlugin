@@ -34,9 +34,11 @@ The package checks reject bundled SQLite payloads and dangling JDBC services.
 Bukkit, Spigot, Paper and Folia use the platform's compatible SQLite driver, as in 7.1.1.
 If the platform lacks one, install `MySQLDriver-1.1.jar` in `plugins/` before startup.
 
-When a configured Velocity JDBC driver is missing and automatic installation is enabled,
-VotingPlugin downloads the standard `MySQLDriver-1.1.jar` from tag `v1.1`, verifies
-its pinned SHA-256, and stages it in `plugins/` for the next proxy startup.
+On Velocity, automatic installation supports the MySQL, MariaDB and PostgreSQL JDBC
+drivers. When an installation needs one of these drivers and automatic installation
+is enabled, VotingPlugin downloads `MySQLDriver-1.1.jar` from tag `v1.1`, verifies
+its pinned SHA-256, and stages it in `plugins/` for the next proxy startup. If a
+configured custom driver is missing, install that driver manually.
 
 On NeoForge, VotingPlugin declares an optional dependency on the `mysqldriver` mod
 and checks for SQLite before opening its database. If the loader lacks SQLite,
