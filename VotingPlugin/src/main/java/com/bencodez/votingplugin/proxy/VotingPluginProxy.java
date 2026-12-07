@@ -187,6 +187,7 @@ public abstract class VotingPluginProxy {
 		private boolean playerOnline;
 		private boolean delayValidated;
 		private boolean delayValidationKnown;
+		private VoteTimeQueue delayRejection;
 
 	}
 
@@ -908,20 +909,14 @@ public abstract class VotingPluginProxy {
 	}
 
 	/**
-	 * Sends a reward-bearing vote envelope and reports whether the selected
-	 * transport accepted it. Known legacy backends retain their existing
-	 * asynchronous semantics. Backends whose capability is not known yet are
-	 * journaled until negotiation completes. HTTP exposes its bounded-queue result
-	 * so a vote is never discarded when the queue is full.
-	 */
-	/**
 	 * Logs a rejected outbox admission at most once per server every five minutes. Rejected
 	 * votes stay cached and are retried on every cache pass, so logging each attempt floods the
 	 * console while a backend stays unreachable.
 	 */
 	private void reportOutboxRejection(String server) {
 		long now = System.currentTimeMillis();
-		long[] state = outboxRejectionReports.computeIfAbsent(server.toLowerCase(Locale.ROOT), key -> new long[] { 0L, 0L });
+		String backend = server == null ? "<unknown>" : server.trim().toLowerCase(Locale.ROOT);
+		long[] state = outboxRejectionReports.computeIfAbsent(backend, key -> new long[] { 0L, 0L });
 		long suppressed;
 		synchronized (state) {
 			if (state[0] != 0L && now - state[0] < TimeUnit.MINUTES.toMillis(5)) {
@@ -936,6 +931,13 @@ public abstract class VotingPluginProxy {
 				+ (suppressed > 0 ? " (" + suppressed + " similar rejections in the last 5 minutes)" : ""));
 	}
 
+	/**
+	 * Sends a reward-bearing vote envelope and reports whether the selected
+	 * transport accepted it. Known legacy backends retain their existing
+	 * asynchronous semantics. Backends whose capability is not known yet are
+	 * journaled until negotiation completes. HTTP exposes its bounded-queue result
+	 * so a vote is never discarded when the queue is full.
+	 */
 	protected synchronized boolean sendVoteEnvelopeAccepted(String server, int delay, JsonEnvelope envelope) {
 		return sendVoteEnvelopeAccepted(server, delay, envelope, null);
 	}
@@ -1500,7 +1502,7 @@ public abstract class VotingPluginProxy {
 			if (vote.isDeliveryStateDirty() && !persistTimeVoteDelivery(vote)) {
 				continue;
 			}
-			if (!vote.isProxyBroadcastHandled() || vote.getUuid().isEmpty() || !vote.getBroadcastTargets().contains(server)
+			if (vote.isDelayRejected() || !vote.isProxyBroadcastHandled() || vote.getUuid().isEmpty() || !vote.getBroadcastTargets().contains(server)
 					|| vote.getBroadcastForwardedServers().contains(server)) {
 				continue;
 			}
@@ -1574,7 +1576,7 @@ public abstract class VotingPluginProxy {
 			if (vote.isDeliveryStateDirty() && !persistTimeVoteDelivery(vote)) {
 				continue;
 			}
-			if (!vote.isProxyBroadcastHandled() || vote.getUuid().isEmpty()) {
+			if (vote.isDelayRejected() || !vote.isProxyBroadcastHandled() || vote.getUuid().isEmpty()) {
 				continue;
 			}
 			Set<String> pendingTargets = new LinkedHashSet<>(vote.getBroadcastTargets());
@@ -1959,6 +1961,7 @@ public abstract class VotingPluginProxy {
 		int acceptedQueuedVotes = 0;
 		int acceptedGlobalQueuedVotes = 0;
 		for (VoteTimeQueue queued : getVoteCacheHandler().getTimeChangeQueue()) {
+			if (queued.isDelayRejected()) continue;
 			if (!queued.isProcessed()) {
 				acceptedGlobalQueuedVotes++;
 			}
@@ -3091,10 +3094,13 @@ public abstract class VotingPluginProxy {
 			return;
 		}
 		try {
+			VoteTimeQueue retained = findQueuedVote(retry.voteId);
 			QueuedVoteResult result = vote(retry.player, retry.service, retry.realVote, retry.timeQueue, retry.queueTime,
-					retry.totals, retry.uuid, null, retry.voteId, retry.delayValidated, retry.delayValidationKnown);
+					retry.totals, retry.uuid, retained != null && retained.isDelayRejected() ? retained : null,
+					retry.voteId, retry.delayValidated, retry.delayValidationKnown);
 			if (result == QueuedVoteResult.RETRY) throw new VoteRetryException();
-			if (retry.timeQueue && findUnprocessedQueuedVote(retry.voteId) != null) {
+			VoteTimeQueue deferred = findUnprocessedQueuedVote(retry.voteId);
+			if (deferred != null && (retry.timeQueue || deferred.isDelayRejected())) {
 				retry.phase = MultiProxyVoteRetry.Phase.PERSIST_DEFERRED_RECEIPT;
 				retry.attempts = 0;
 				if (persistDeferredMultiProxyReceipt(retry)) multiProxyVoteRetries.remove(retry.voteId);
@@ -6095,6 +6101,43 @@ public abstract class VotingPluginProxy {
 		return sendVoteEnvelopeAccepted(playerServer, 1, envelope);
 	}
 
+	/** Retries only the notice for an already rejected occurrence, never its vote effects. */
+	private QueuedVoteResult retryDelayRejectedVote(VoteTimeQueue rejection, boolean durableOwner) {
+		UUID voteId = rejection.getVoteId();
+		if (rejection.isProcessed()) return QueuedVoteResult.TERMINAL;
+		if (durableOwner && rejection.isDeliveryStateDirty() && !persistTimeVoteDelivery(rejection)) {
+			return QueuedVoteResult.RETRY;
+		}
+		String player = getProperName(rejection.getUuid(), rejection.getName());
+		boolean online = isPlayerOnlineForVoteRouting(player);
+		String server = online ? getCurrentPlayerServerForVoteRouting(player) : null;
+		if (sendVoteDelayRejected(voteId, player, rejection.getUuid(), rejection.getService(), online, server)) {
+			if (durableOwner) {
+				// Persist completion before deletion so a failed delete cannot resend the notice.
+				rejection.setProcessed(true);
+				rejection.setMultiProxyCompletionPending(!rejection.getMultiProxyOrigin().isBlank());
+				rejection.setDeliveryStateDirty(true);
+				if (!persistTimeVoteDelivery(rejection)) return QueuedVoteResult.RETRY;
+			}
+			liveVoteRetries.remove(voteId);
+			return QueuedVoteResult.TERMINAL;
+		}
+		if (durableOwner) {
+			// This retry has no vote effects and cannot hold up unrelated queue rows.
+			scheduleTimeVoteRetry();
+			return QueuedVoteResult.RETRY_NONBLOCKING;
+		}
+		VoteCacheHandler cache = getVoteCacheHandler();
+		if (cache != null && cache.addTimeVoteToCache(rejection)) {
+			rejection.setDeliveryStateDirty(false);
+			liveVoteRetries.remove(voteId);
+			scheduleTimeVoteRetry();
+			// The live caller may finish: the durable row now owns notification delivery.
+			return QueuedVoteResult.TERMINAL;
+		}
+		return QueuedVoteResult.RETRY;
+	}
+
 	private JsonEnvelope cachedVoteEnvelope(OfflineBungeeVote vote, boolean online, boolean broadcast,
 			int num, int numberOfVotes) {
 		// Older cache rows may have been timestamped by an intermediate receiver.
@@ -6162,7 +6205,7 @@ public abstract class VotingPluginProxy {
 
 		if (includeTimeChangeQueue && player != null) {
 			for (VoteTimeQueue queuedVote : getVoteCacheHandler().getTimeChangeQueue()) {
-				if (queuedVote.getName().equalsIgnoreCase(player)
+				if (!queuedVote.isDelayRejected() && queuedVote.getName().equalsIgnoreCase(player)
 						&& queuedVote.getService().equalsIgnoreCase(service)) {
 					mostRecentTime = Math.max(mostRecentTime, queuedVote.getTime());
 				}
@@ -6334,6 +6377,7 @@ public abstract class VotingPluginProxy {
 			}
 			queued.setMultiProxyForwardingHandled(retry.multiProxyForwardingHandled);
 			if (retry.delayValidationKnown) queued.setDelayValidated(retry.delayValidated);
+			if (retry.delayRejection != null) queued.markDelayRejected();
 			if (retry.totals != null) queued.setTotals(retry.totals.toString());
 			if (retry.canonicalOccurrenceTime != 0L) queued.setCanonicalOccurrenceTime(retry.canonicalOccurrenceTime);
 		}
@@ -6447,6 +6491,17 @@ public abstract class VotingPluginProxy {
 			LiveVoteRetryState retryState = liveVoteRetries.get(voteId);
 			if (retryState != null && !requestIdentity.equals(retryState.requestIdentity)) {
 				throw new IllegalArgumentException("Retry ID does not match the original vote");
+			}
+			if (queuedVote != null && queuedVote.isDelayRejected()) {
+				return retryDelayRejectedVote(queuedVote, true);
+			}
+			if (retryState != null && retryState.delayRejection != null) {
+				if (queuedVote != null) {
+					queuedVote.setUuid(retryState.delayRejection.getUuid());
+					queuedVote.markDelayRejected();
+					return retryDelayRejectedVote(queuedVote, true);
+				}
+				return retryDelayRejectedVote(retryState.delayRejection, false);
 			}
 			boolean resumingAfterTotals = retryState != null
 					|| queuedVote != null && queuedVote.isTotalsApplied();
@@ -6595,10 +6650,35 @@ public abstract class VotingPluginProxy {
 				data = getProxyMySQL().getExactQuery(new Column("uuid", new DataValueString(uuid)));
 				if (!checkVoteDelay(uuid, player, service, data, queuedVote == null)) {
 					log("Vote delay is not met for " + player + "/" + service + ", skipping vote");
-					if (!sendVoteDelayRejected(voteId, player, uuid, service, playerOnline, playerServer)) {
-						return QueuedVoteResult.RETRY;
+					VoteTimeQueue rejection = queuedVote == null
+							? new VoteTimeQueue(voteId, requestPlayer, service, time) : queuedVote;
+					rejection.setUuid(uuid);
+					rejection.setRealVote(realVote);
+					rejection.setCanonicalOccurrenceTime(canonicalOccurrenceTime);
+					if (forwardedOccurrence != null) rejection.setMultiProxyOrigin(forwardedOccurrence.origin);
+					rejection.markDelayRejected();
+					QueuedVoteResult result = retryDelayRejectedVote(rejection, queuedVote != null);
+					if (queuedVote == null && result == QueuedVoteResult.RETRY) {
+						// Storage is unavailable. Fence the stable live retry before returning to
+						// the listener; its shutdown snapshot also carries the rejected decision.
+						if (liveVoteRetries.size() >= MAX_LIVE_VOTE_RETRIES) {
+							logSevere("Unable to retain delay-rejection notification for " + voteId
+									+ "; rejecting the vote without a notification");
+							return QueuedVoteResult.TERMINAL;
+						}
+						LiveVoteRetryState rejected = new LiveVoteRetryState();
+						rejected.requestIdentity = requestIdentity;
+						rejected.player = requestPlayer;
+						rejected.service = service;
+						rejected.uuid = uuid;
+						rejected.time = time;
+						rejected.canonicalOccurrenceTime = canonicalOccurrenceTime;
+						rejected.realVote = realVote;
+						rejected.playerOnline = playerOnline;
+						rejected.delayRejection = rejection;
+						liveVoteRetries.put(voteId, rejected);
 					}
-					return QueuedVoteResult.TERMINAL;
+					return result;
 				}
 			}
 

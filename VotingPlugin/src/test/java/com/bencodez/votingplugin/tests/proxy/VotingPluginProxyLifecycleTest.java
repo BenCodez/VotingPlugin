@@ -578,6 +578,19 @@ class VotingPluginProxyLifecycleTest {
 	}
 
 	@Test
+	void nullBackendRejectionDoesNotThrowAndReportsAreRateLimited() {
+		VotingPluginProxyTestImpl proxy = new VotingPluginProxyTestImpl();
+		proxy.setMethod(BungeeMethod.PLUGINMESSAGING);
+		JsonEnvelope vote = VotingPluginWire.vote("Player", UUID.randomUUID().toString(), "site", 10L,
+				true, true, "", UUID.randomUUID(), false, false, 1, 1);
+		assertFalse(proxy.sendVoteEnvelopeAcceptedForTest(null, 1, vote));
+		assertFalse(proxy.sendVoteEnvelopeAcceptedForTest(null, 1, vote));
+		assertFalse(proxy.sendVoteEnvelopeAcceptedForTest("Server1", 1, vote));
+		assertFalse(proxy.sendVoteEnvelopeAcceptedForTest(" server1 ", 1, vote));
+		assertEquals(2, proxy.getSevereMessages().size());
+	}
+
+	@Test
 	void unknownBackendCapabilityJournalsVoteBeforeReportingAcceptance(@TempDir Path directory)
 			throws Exception {
 		VotingPluginProxyTestImpl proxy = new VotingPluginProxyTestImpl();
