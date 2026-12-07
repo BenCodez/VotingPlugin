@@ -18,7 +18,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
 import javax.tools.ToolProvider;
 
 import org.junit.jupiter.api.Test;
@@ -83,13 +85,27 @@ public class PackagedArtifactTest {
     }
 
     private static boolean sqlitePayload(String name) {
-        String lower = name.toLowerCase(java.util.Locale.ROOT);
-        return lower.startsWith("org/sqlite/") || lower.contains("/org/sqlite/")
-                || lower.startsWith("meta-inf/maven/org.xerial/sqlite-jdbc/")
-                || lower.endsWith("/sqlite/jdbc.class") || lower.endsWith("/sqlitejdbcloader.class")
-                || lower.endsWith("/libsqlitejdbc.so") || lower.endsWith("/libsqlitejdbc.dylib")
-                || lower.endsWith("/sqlitejdbc.dll")
-                || (lower.endsWith(".jar") && lower.contains("sqlite"));
+        String path = "/" + name.toLowerCase(java.util.Locale.ROOT);
+        return path.contains("/org/sqlite/") || path.startsWith("/meta-inf/maven/org.xerial/sqlite-jdbc/")
+                || path.endsWith("/sqlite/jdbc.class") || path.endsWith("/sqlitejdbcloader.class")
+                || path.endsWith("/libsqlitejdbc.so") || path.endsWith("/libsqlitejdbc.dylib")
+                || path.endsWith("/sqlitejdbc.dll")
+                || (path.endsWith(".jar") && path.contains("sqlite"));
+    }
+
+    @Test
+    void rejectsSqliteNativesAtTheArchiveRoot(@TempDir Path directory) throws Exception {
+        Path archive = directory.resolve("plugin.jar");
+        for (String name : Arrays.asList("libsqlitejdbc.so", "libsqlitejdbc.dylib", "sqlitejdbc.dll")) {
+            try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(archive))) {
+                output.putNextEntry(new JarEntry(name));
+                output.closeEntry();
+            }
+            try (JarFile artifact = new JarFile(archive.toFile())) {
+                AssertionError failure = assertThrows(AssertionError.class, () -> assertNoBundledSqlite(artifact));
+                assertTrue(failure.getMessage().contains(name));
+            }
+        }
     }
 
     private static void assertNoBundledSqlite(JarFile artifact) throws Exception {

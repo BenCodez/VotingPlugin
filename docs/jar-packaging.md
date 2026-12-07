@@ -31,17 +31,19 @@ VotingPlugin does not ship SQLite JDBC classes, native libraries, or nested
 SQLite driver JARs in any distribution. Its Maven SQLite dependency is test-only.
 The package checks reject bundled SQLite payloads and dangling JDBC services.
 
-Bukkit/Spigot/Paper/Folia use the platform's compatible JDBC driver, as in 7.1.1.
-If the platform lacks one, an optional MySQLDriver plugin can supply the driver
-once a compatible version is released and installed before VotingPlugin starts.
-Do not require MySQLDriver on platforms that already supply SQLite. Proxy SQL
-configuration continues to use its existing network database drivers.
+Bukkit, Spigot, Paper and Folia use the platform's compatible SQLite driver, as in 7.1.1.
+If the platform lacks one, install `MySQLDriver-1.1.jar` in `plugins/` before startup.
+
+When a configured Velocity JDBC driver is missing and automatic installation is enabled,
+VotingPlugin downloads the standard `MySQLDriver-1.1.jar` from tag `v1.1`, verifies
+its pinned SHA-256, and stages it in `plugins/` for the next proxy startup.
 
 On NeoForge, VotingPlugin declares an optional dependency on the `mysqldriver` mod
-and checks for SQLite before opening its database. The MySQLDriver `neoforge`
-classifier supplies Xerial through NeoForge Jar-in-Jar discovery. Install that
-artifact in the server's `mods/` directory when the loader lacks a compatible driver.
-Verify the release pair on a dedicated Minecraft 1.21.1 server running Java 21.
+and checks for SQLite before opening its database. If the loader lacks SQLite,
+install `NeoForge-MySQLDriver-1.1.jar` in `mods/` before startup. NeoForge loads
+the nested Xerial driver and its native libraries, including on offline restarts.
+[MySQLDriver v1.1 release and checksums](https://github.com/BenCodez/MySQLDriver/releases/tag/v1.1)
+
 The isolated package test exercises the runtime with an external JDBC dependency
 and verifies failure before database creation when that dependency is absent.
 

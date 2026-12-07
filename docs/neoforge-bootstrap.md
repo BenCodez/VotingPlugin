@@ -3,10 +3,10 @@
 The single `VotingPlugin.jar` contains an experimental NeoForge 21.1 entry point for Minecraft 1.21.1. Native vote ingress remains disabled. Bukkit and proxy behavior remains on its existing paths.
 
 The NeoForge backend needs a loader-visible SQLite JDBC driver. If your server already provides one, keep using it.
-Otherwise, place the MySQLDriver release asset `NeoForge-MySQLDriver-<version>.jar` alongside
+Otherwise, place `NeoForge-MySQLDriver-1.1.jar` from the v1.1 release alongside
 `VotingPlugin.jar` in the server's `mods/` directory before startup. Its nested SQLite JDBC JAR supplies the driver
 and native libraries for offline use. Keep the provider installed across restarts and upgrades.
-[MySQLDriver releases](https://github.com/BenCodez/MySQLDriver/releases)
+[MySQLDriver v1.1 release and checksums](https://github.com/BenCodez/MySQLDriver/releases/tag/v1.1)
 
 On server start, the entry point creates `config/votingplugin/`, installs the packaged `Config.yml`, `VoteSites.yml`, and `SpecialRewards.yml` only when missing, reads them, and opens the existing AdvancedCore SQLite user backend in `VotingPlugin.db`. The bootstrap currently accepts `DataStorage: SQLITE` only. Its separate `VotingPlugin_NeoForgeUsers` table stores the player name, all-time/monthly/daily/weekly totals, points, and per-site last-vote timestamps needed by the shared accounting step. Existing UUID-only bootstrap tables are extended in place. The accounting adapter is a storage foundation and is not wired to live vote ingress. The runtime closes the backend and clears queued tasks and online player identities on server stop.
 
