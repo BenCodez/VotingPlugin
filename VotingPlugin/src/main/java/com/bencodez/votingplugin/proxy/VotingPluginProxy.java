@@ -338,6 +338,7 @@ public abstract class VotingPluginProxy {
 	private final AtomicBoolean sharedTransportCompatibilityWarningLogged = new AtomicBoolean();
 	private volatile long redisPublisherRetryAfter;
 	private boolean timeVoteRetryScheduled;
+	private boolean delayRejectionRetryScheduled;
 	private boolean timeVoteDeliveryRetryScheduled;
 	private boolean cachedVoteDeliveryRetryScheduled;
 	private boolean votePartyDeliveryRetryScheduled;
@@ -4054,20 +4055,25 @@ public abstract class VotingPluginProxy {
 	}
 
 	public synchronized void processQueue() {
+		processQueue(false);
+	}
+
+	private synchronized void processQueue(boolean rejectionOnly) {
 		java.util.Queue<VoteTimeQueue> timeChangeQueue = getVoteCacheHandler().getTimeChangeQueue();
 		// Work from a bounded snapshot so an already-processed ACK outbox can remain
 		// durable without monopolizing the head of the rollover queue.
 		for (VoteTimeQueue vote : new ArrayList<>(timeChangeQueue)) {
+			if (rejectionOnly && !vote.isDelayRejected()) continue;
 			if (!timeChangeQueue.contains(vote)) continue;
 			if (vote.isMultiProxyCompletionPending()) {
 				if (!getVoteCacheHandler().hasMultiProxyVoteCompletion(vote.getVoteId())
 						&& !getVoteCacheHandler().markMultiProxyVoteCompletedDurably(vote.getVoteId())) {
-					scheduleTimeVoteRetry();
+					scheduleTimeVoteRetry(rejectionOnly);
 					return;
 				}
 				acknowledgeCompletedMultiProxyVote(vote.getVoteId(), vote.getMultiProxyOrigin());
 				if (!getVoteCacheHandler().removeTimeVote(vote)) {
-					scheduleTimeVoteRetry();
+					scheduleTimeVoteRetry(rejectionOnly);
 					return;
 				}
 				continue;
@@ -4081,18 +4087,18 @@ public abstract class VotingPluginProxy {
 				// standalone broadcasts; removing this row would lose their stable IDs.
 				retryPendingTimeBroadcasts();
 				if (vote.hasPendingHttpBroadcastDeliveryIds()) {
-					scheduleTimeVoteRetry();
+					scheduleTimeVoteRetry(rejectionOnly);
 					continue;
 				}
 			}
 			if (vote.isProcessed() && vote.isDeliveryStateDirty() && !persistTimeVoteDelivery(vote)) {
-				scheduleTimeVoteRetry();
+				scheduleTimeVoteRetry(rejectionOnly);
 				return;
 			}
 			if (vote.isProcessed() && vote.isMultiProxyForwardingRequired()
 					&& !vote.isMultiProxyForwardingHandled()) {
 				if (!retryDurableMultiProxyOutbox(vote)) {
-					scheduleTimeVoteRetry();
+					scheduleTimeVoteRetry(rejectionOnly);
 					continue;
 				}
 			}
@@ -4118,14 +4124,14 @@ public abstract class VotingPluginProxy {
 						: VoteTotalsSnapshot.parseStorage(forwardedTotals[1]);
 				QueuedVoteResult result = replayQueuedVote(vote, queuedTotals, queuedRealVote);
 				if (result == QueuedVoteResult.RETRY || result == QueuedVoteResult.RETRY_NONBLOCKING) {
-					scheduleTimeVoteRetry();
+					scheduleTimeVoteRetry(rejectionOnly);
 					if (result == QueuedVoteResult.RETRY_NONBLOCKING) continue;
 					return;
 				}
 				if ((result == QueuedVoteResult.SUCCESS || result == QueuedVoteResult.TERMINAL)
 						&& !vote.getMultiProxyOrigin().isBlank()) {
 					if (!getVoteCacheHandler().markMultiProxyVoteCompletedDurably(vote.getVoteId())) {
-						scheduleTimeVoteRetry();
+						scheduleTimeVoteRetry(rejectionOnly);
 						return;
 					}
 					acknowledgeCompletedMultiProxyVote(vote.getVoteId(), vote.getMultiProxyOrigin());
@@ -4140,7 +4146,7 @@ public abstract class VotingPluginProxy {
 				}
 			}
 			if (!getVoteCacheHandler().removeTimeVote(vote)) {
-				scheduleTimeVoteRetry();
+				scheduleTimeVoteRetry(rejectionOnly);
 				return;
 			}
 			getVoteCacheHandler().clearTimeVoteCompletion(vote);
@@ -4149,6 +4155,10 @@ public abstract class VotingPluginProxy {
 
 	private void scheduleTimeVoteRetry() {
 		scheduleTimeVoteRetry(5);
+	}
+
+	private void scheduleTimeVoteRetry(boolean rejectionOnly) {
+		scheduleTimeVoteRetry(5, rejectionOnly);
 	}
 
 	/**
@@ -4162,19 +4172,27 @@ public abstract class VotingPluginProxy {
 	}
 
 	private boolean scheduleTimeVoteRetry(long delaySeconds) {
-		if (timeVoteRetryScheduled) return true;
+		return scheduleTimeVoteRetry(delaySeconds, false);
+	}
+
+	private boolean scheduleTimeVoteRetry(long delaySeconds, boolean rejectionOnly) {
+		if (rejectionOnly ? delayRejectionRetryScheduled : timeVoteRetryScheduled) return true;
 		if (getScheduler() == null) return false;
-		timeVoteRetryScheduled = true;
+		if (rejectionOnly) delayRejectionRetryScheduled = true;
+		else timeVoteRetryScheduled = true;
 		try {
 			getScheduler().schedule(() -> {
 				synchronized (VotingPluginProxy.this) {
-					timeVoteRetryScheduled = false;
+					if (rejectionOnly) delayRejectionRetryScheduled = false;
+					else timeVoteRetryScheduled = false;
 				}
-				processQueue();
+				if (rejectionOnly) processQueue(true);
+				else processQueue();
 			}, delaySeconds, TimeUnit.SECONDS);
 			return true;
 		} catch (RuntimeException e) {
-			timeVoteRetryScheduled = false;
+			if (rejectionOnly) delayRejectionRetryScheduled = false;
+			else timeVoteRetryScheduled = false;
 			debug("Unable to schedule rollover vote retry: " + e.getMessage());
 			return false;
 		}
@@ -6104,6 +6122,17 @@ public abstract class VotingPluginProxy {
 	/** Retries only the notice for an already rejected occurrence, never its vote effects. */
 	private QueuedVoteResult retryDelayRejectedVote(VoteTimeQueue rejection, boolean durableOwner) {
 		UUID voteId = rejection.getVoteId();
+		if (!durableOwner) {
+			// addTimeVoteToCache treats duplicate IDs as success without updating them.
+			// Reuse the actual row so an older retained occurrence cannot lose the rejection fence.
+			VoteTimeQueue retained = findQueuedVote(voteId);
+			if (retained != null) {
+				if (retained.isProcessed()) return QueuedVoteResult.TERMINAL;
+				retained.setUuid(rejection.getUuid());
+				retained.markDelayRejected();
+				return retryDelayRejectedVote(retained, true);
+			}
+		}
 		if (rejection.isProcessed()) return QueuedVoteResult.TERMINAL;
 		if (durableOwner && rejection.isDeliveryStateDirty() && !persistTimeVoteDelivery(rejection)) {
 			return QueuedVoteResult.RETRY;
@@ -6124,14 +6153,14 @@ public abstract class VotingPluginProxy {
 		}
 		if (durableOwner) {
 			// This retry has no vote effects and cannot hold up unrelated queue rows.
-			scheduleTimeVoteRetry();
+			scheduleTimeVoteRetry(true);
 			return QueuedVoteResult.RETRY_NONBLOCKING;
 		}
 		VoteCacheHandler cache = getVoteCacheHandler();
 		if (cache != null && cache.addTimeVoteToCache(rejection)) {
 			rejection.setDeliveryStateDirty(false);
 			liveVoteRetries.remove(voteId);
-			scheduleTimeVoteRetry();
+			scheduleTimeVoteRetry(true);
 			// The live caller may finish: the durable row now owns notification delivery.
 			return QueuedVoteResult.TERMINAL;
 		}

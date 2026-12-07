@@ -3570,7 +3570,11 @@ public class VotingPluginProxyTest {
 		java.util.UUID id = java.util.UUID.randomUUID();
 		String playerId = java.util.UUID.randomUUID().toString();
 
+		java.util.concurrent.ScheduledExecutorService scheduler = Mockito.mock(java.util.concurrent.ScheduledExecutorService.class);
+		proxy.setSchedulerForTest(scheduler);
 		proxy.vote("Player", "Service", true, false, 0, null, playerId, id);
+		org.mockito.ArgumentCaptor<Runnable> scheduled = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+		verify(scheduler).schedule(scheduled.capture(), Mockito.eq(5L), Mockito.eq(java.util.concurrent.TimeUnit.SECONDS));
 		VoteTimeQueue rejected = queue.remove();
 		assertTrue(rejected.isDelayRejected());
 		assertEquals(id, rejected.getVoteId());
@@ -3585,6 +3589,10 @@ public class VotingPluginProxyTest {
 		VoteTimeQueue later = new VoteTimeQueue(java.util.UUID.randomUUID(), "OtherPlayer", "Service", 101L);
 		later.setProcessed(true);
 		queue.add(later);
+		// A live notification retry must not prematurely replay the ordinary rollover queue.
+		scheduled.getValue().run();
+		assertTrue(queue.contains(restored));
+		assertTrue(queue.contains(later));
 		proxy.processQueue();
 		assertTrue(queue.contains(restored));
 		assertFalse(queue.contains(later));
