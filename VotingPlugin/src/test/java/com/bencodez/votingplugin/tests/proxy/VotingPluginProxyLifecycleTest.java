@@ -383,6 +383,48 @@ class VotingPluginProxyLifecycleTest {
 	}
 
 	@Test
+	void delayRejectionReceiptWaitsForDurableTimedCompletion(@TempDir Path directory) throws Exception {
+		VotingPluginProxyTestImpl proxy = org.mockito.Mockito.spy(new VotingPluginProxyTestImpl());
+		proxy.setMethod(BungeeMethod.HTTP);
+		com.bencodez.votingplugin.proxy.cache.VoteCacheHandler cache = mock(com.bencodez.votingplugin.proxy.cache.VoteCacheHandler.class);
+		org.mockito.Mockito.doReturn(cache).when(proxy).getVoteCacheHandler();
+		UUID id = UUID.randomUUID();
+		String uuid = UUID.randomUUID().toString();
+		com.bencodez.votingplugin.timequeue.VoteTimeQueue source =
+				new com.bencodez.votingplugin.timequeue.VoteTimeQueue(id, "Player", "site", 100L);
+		source.setUuid(uuid);
+		source.markDelayRejected();
+		java.util.Queue<com.bencodez.votingplugin.timequeue.VoteTimeQueue> queue = new java.util.concurrent.ConcurrentLinkedQueue<>();
+		queue.add(source);
+		when(cache.getTimeChangeQueue()).thenReturn(queue);
+		ReliableVoteDeliveryOutboxAccess outbox = new ReliableVoteDeliveryOutboxAccess(directory.resolve("rejection-receipt.dat"));
+		assertTrue(outbox.offer("survival", VotingPluginWire.voteDelayRejected("Player", uuid, "site", true, id)));
+		setField(proxy, "reliableVoteDeliveryOutbox", outbox);
+		@SuppressWarnings("unchecked")
+		Set<String> reliable = (Set<String>) field(proxy, "reliableVoteDeliveryServers");
+		reliable.add("survival");
+		Method completion = VotingPluginProxy.class.getDeclaredMethod("handleVoteDeliveryAcknowledgement", JsonEnvelope.class);
+		completion.setAccessible(true);
+		Method release = VotingPluginProxy.class.getDeclaredMethod("handleVoteDeliveryReceiptReleaseAcknowledgement", JsonEnvelope.class);
+		release.setAccessible(true);
+		JsonEnvelope ack = VotingPluginWire.voteDeliveryAcknowledgement("survival", id, VotingPluginWire.SUB_VOTE_DELAY_REJECTED);
+		JsonEnvelope released = VotingPluginWire.voteDeliveryReceiptReleaseAcknowledgement("survival", id, VotingPluginWire.SUB_VOTE_DELAY_REJECTED);
+		ReflectiveAccess.invoke(completion, proxy, new Object[]{ack});
+		assertTrue(outbox.snapshot().get(0).awaitingReceiptRelease());
+		ReflectiveAccess.invoke(release, proxy, new Object[]{released});
+		assertEquals(1, outbox.size());
+
+		source.setProcessed(true);
+		when(cache.updateTimeVote(source)).thenReturn(false, true);
+		ReflectiveAccess.invoke(release, proxy, new Object[]{released});
+		assertEquals(1, outbox.size());
+		assertTrue(source.isDeliveryStateDirty());
+		ReflectiveAccess.invoke(release, proxy, new Object[]{released});
+		assertEquals(0, outbox.size());
+		assertFalse(source.isDeliveryStateDirty());
+	}
+
+	@Test
 	void retiresAcceptedLegacyDeliveryWithoutWaitingForUnsupportedRelease(@TempDir Path directory) throws Exception {
 		VotingPluginProxyTestImpl proxy = new VotingPluginProxyTestImpl();
         initializeEmptyVoteCache(proxy);

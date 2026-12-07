@@ -846,6 +846,45 @@ public class VoteCacheHandlerVoteIdTest {
 	}
 
 	@Test
+	public void rejectedSqlTimedRowRecoversEmergencyDecisionAndCompletionAfterRestart() throws Exception {
+		VotingPluginBungee plugin = mock(VotingPluginBungee.class);
+		when(plugin.getDataFolder()).thenReturn(tempDir.toFile());
+		BungeeJsonVoteCache durableStorage = new BungeeJsonVoteCache(plugin);
+		UUID id = UUID.randomUUID();
+		String uuid = UUID.randomUUID().toString();
+		VoteTimeQueue queued = new VoteTimeQueue(id, "Player", "Service", 100L);
+		queued.setUuid(uuid);
+		queued.setTimedVoteCacheRowId(42);
+		queued.setHttpBroadcastDeliveryId("backend-a", UUID.randomUUID().toString());
+		String metadata = com.bencodez.votingplugin.proxy.VotingPluginWire.REWARD_ROUTING_MODE_KEY + ":single";
+		queued.setHttpBroadcastDeliveryId(metadata, id.toString());
+		queued.markDelayRejected();
+		assertFalse(queued.hasPendingHttpBroadcastDeliveryIds());
+		assertEquals(id.toString(), queued.getHttpBroadcastDeliveryId(metadata));
+		queued.setProcessed(true);
+
+		VoteCacheHandler first = newVerifyingHandler(durableStorage);
+		ProxyTimedVoteCacheTable sql = mock(ProxyTimedVoteCacheTable.class);
+		when(sql.updateTimedVote(queued)).thenReturn(false);
+		setPrivateField(first, "useMySQL", true);
+		setPrivateField(first, "timedVoteCacheTable", sql);
+		assertTrue(first.updateTimeVote(queued));
+
+		VoteCacheHandler restarted = newMysqlEnabledLoadHandler(new BungeeJsonVoteCache(plugin));
+		ProxyTimedVoteCacheTable staleSql = mock(ProxyTimedVoteCacheTable.class);
+		when(staleSql.getAllVotesChecked()).thenReturn(List.of(new ProxyTimedVoteCacheTable.TimedVoteRow(42,
+				"Player", "Service", 100L, id, uuid, false, "", "", "", false)));
+		setPrivateField(restarted, "timedVoteCacheTable", staleSql);
+		restarted.load();
+		assertEquals(1, restarted.getTimeChangeQueue().size());
+		VoteTimeQueue recovered = restarted.getTimeChangeQueue().element();
+		assertEquals(42, recovered.getTimedVoteCacheRowId());
+		assertTrue(recovered.isDelayRejected());
+		assertTrue(recovered.isProcessed());
+		assertTrue(recovered.isDeliveryStateDirty());
+	}
+
+	@Test
 	public void timedVoteSqlTwinRejectsJsonOnlyRemoval() throws Exception {
 		UUID voteId = UUID.randomUUID();
 		VoteTimeQueue queued = new VoteTimeQueue(voteId, "Player", "Service", 100L);

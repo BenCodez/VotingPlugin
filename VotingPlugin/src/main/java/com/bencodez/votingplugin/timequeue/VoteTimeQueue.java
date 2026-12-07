@@ -296,7 +296,14 @@ public class VoteTimeQueue {
 	public void markDelayRejected() {
 		if (voteId == null) throw new IllegalStateException("Delay rejection requires a stable vote ID");
 		setHttpBroadcastDeliveryId(DELAY_REJECTION_KEY, voteId.toString());
+		clearRejectedBroadcastIds();
 		deliveryStateDirty = true;
+	}
+
+	/** Removes only ordinary broadcast work from a notification-only row. */
+	public boolean clearRejectedBroadcastIds() {
+		return isDelayRejected() && httpBroadcastDeliveryIds.keySet().removeIf(key -> !key.startsWith(
+				com.bencodez.votingplugin.proxy.VotingPluginWire.REWARD_QUEUE_METADATA_PREFIX));
 	}
 
 	/** Stores an authoritative upstream delay-validation decision. */
