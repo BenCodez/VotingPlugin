@@ -6229,7 +6229,8 @@ public abstract class VotingPluginProxy {
 			return QueuedVoteResult.TERMINAL;
 		}
 		if (durableOwner) {
-			// This retry has no vote effects and cannot hold up unrelated queue rows.
+			// The durable row owns this notification, even while its backend is unavailable.
+			releaseDurablyRetainedDelayRejection(rejection);
 			scheduleTimeVoteRetry(true);
 			return QueuedVoteResult.RETRY_NONBLOCKING;
 		}
@@ -6429,6 +6430,26 @@ public abstract class VotingPluginProxy {
 		}
 	}
 
+	/**
+	 * Transfers notification-only ownership to a successfully committed platform
+	 * emergency journal. Call only after the primary or rescue write succeeds.
+	 * Ordinary live retries with uncertain vote effects remain fenced.
+	 */
+	public synchronized void confirmEmergencyDelayRejectionsRetained(Collection<VoteTimeQueue> retained) {
+		for (VoteTimeQueue rejection : retained) releaseDurablyRetainedDelayRejection(rejection);
+	}
+
+	private void releaseDurablyRetainedDelayRejection(VoteTimeQueue retained) {
+		if (retained == null || !retained.isDelayRejected()) return;
+		UUID voteId = retained.getVoteId();
+		LiveVoteRetryState retry = liveVoteRetries.get(voteId);
+		if (retry != null && retry.delayRejection != null
+				&& java.util.Objects.equals(retry.delayRejection.getUuid(), retained.getUuid())
+				&& java.util.Objects.equals(retry.delayRejection.getService(), retained.getService())) {
+			liveVoteRetries.remove(voteId);
+		}
+	}
+
 	/** Releases retry-only state after the bounded event-listener retries are exhausted. */
 	public synchronized void abandonLiveVoteRetry(UUID voteId) {
 		if (voteId != null) liveVoteRetries.remove(voteId);
@@ -6504,7 +6525,12 @@ public abstract class VotingPluginProxy {
 		}
 		if (queued == null) {
 			queued = recovery;
-			return cache.addTimeVoteToCache(queued);
+			if (!cache.addTimeVoteToCache(queued)) return false;
+			if (queued.isDelayRejected()) {
+				queued.setDeliveryStateDirty(false);
+				releaseDurablyRetainedDelayRejection(queued);
+			}
+			return true;
 		}
 		LiveVoteRetryState retry = liveVoteRetries.get(recovery.getVoteId());
 		if (retry == null && !recovery.isDelayRejected() && !recovery.isVotePartyApplied() && !recovery.isTotalsApplied()
@@ -6533,7 +6559,10 @@ public abstract class VotingPluginProxy {
 		if (state.isDelayRejected()) queued.markDelayRejected();
 		queued.setDeliveryStateDirty(true);
 		if (!cache.updateTimeVote(queued)) return false;
-		if (retry != null) retry.queuedVote = queued;
+		if (queued.isDelayRejected()) {
+			queued.setDeliveryStateDirty(false);
+			releaseDurablyRetainedDelayRejection(queued);
+		} else if (retry != null) retry.queuedVote = queued;
 		return true;
 	}
 
