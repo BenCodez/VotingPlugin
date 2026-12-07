@@ -36,9 +36,12 @@ If the platform lacks one, install `MySQLDriver-1.1.jar` in `plugins/` before st
 
 On Velocity, automatic installation supports the MySQL, MariaDB and PostgreSQL JDBC
 drivers. When an installation needs one of these drivers and automatic installation
-is enabled, VotingPlugin downloads `MySQLDriver-1.1.jar` from tag `v1.1`, verifies
-its pinned SHA-256, and stages it in `plugins/` for the next proxy startup. If a
-configured custom driver is missing, install that driver manually.
+is enabled, VotingPlugin selects the highest version in its reviewed driver catalog
+(currently `v1.1`). It downloads the standard JAR by its exact tag, verifies that
+version's pinned SHA-256, and stages it in `plugins/` for the next proxy startup.
+A GitHub Latest change cannot select a different JAR. New versions need a reviewed
+catalog entry in VotingPlugin; an unavailable or mismatched JAR fails rather than
+falling back to an older build. Install missing custom drivers manually.
 
 On NeoForge, VotingPlugin declares an optional dependency on the `mysqldriver` mod
 and checks for SQLite before opening its database. If the loader lacks SQLite,
