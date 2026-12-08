@@ -6698,7 +6698,6 @@ public abstract class VotingPluginProxy {
 		}
 		return queued;
 	}
-	}
 
 	/** Imports a platform emergency-journal record into the normal durable cache. */
 	public synchronized boolean retainIncomingVoteForRestart(VoteTimeQueue recovery) {
