@@ -44,6 +44,25 @@ class ReliableVoteDeliveryOutboxTest {
 	}
 
 	@Test
+	void unacknowledgedBackendCannotTakeTheRewardAllowanceOfOtherBackends() throws Exception {
+		Path file = directory.resolve("per-server.dat");
+		ReliableVoteDeliveryOutboxAccess outbox = new ReliableVoteDeliveryOutboxAccess(file);
+		for (int i = 0; i < ReliableVoteDeliveryOutboxAccess.MAX_ENTRIES_PER_SERVER; i++) {
+			assertTrue(outbox.offer("Silent-Backend", rewardVote(i)));
+		}
+		assertFalse(outbox.offer("silent-backend", rewardVote(100_000)));
+		assertTrue(outbox.offer("backend-b", rewardVote(100_001)));
+		ReliableVoteDeliveryOutboxAccess restarted = new ReliableVoteDeliveryOutboxAccess(file);
+		assertFalse(restarted.offer("Silent-Backend", rewardVote(100_002)));
+		assertTrue(restarted.offer("backend-c", rewardVote(100_003)));
+	}
+
+	private static JsonEnvelope rewardVote(int i) {
+		return VotingPluginWire.vote("test-player", new UUID(1, i).toString(), "synthetic-service", 1L, true, true, "",
+				new UUID(2, i), false, false, 1, 1);
+	}
+
+	@Test
 	void persistsUntilMatchingBackendAcknowledgesCompletion() throws Exception {
 		Path file = directory.resolve("outbox.dat");
 		UUID voteId = UUID.randomUUID();

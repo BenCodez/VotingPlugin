@@ -1152,7 +1152,13 @@ public abstract class VoteCacheHandler {
 			if (timedVoteCacheTable.updateTimedVote(vote)) {
 				return !hasJsonTimeVote(vote) || updateTimeVoteJson(vote);
 			}
-			if (vote.getTimedVoteCacheRowId() > 0) return false;
+			if (vote.getTimedVoteCacheRowId() > 0) {
+				// Rejection is monotonic and has no reward side effects. A durable JSON
+				// rejection fence may safely override a stale SQL timed row on recovery.
+				// Ordinary reward-bearing rows still require their SQL update.
+				if (!vote.isDelayRejected()) return false;
+				return hasJsonTimeVote(vote) ? updateTimeVoteJson(vote) : persistTimeVoteToJson(vote);
+			}
 			// A timed vote can have been admitted to the JSON emergency journal when
 			// its initial SQL insert failed. Keep delivery-state ACKs durable there
 			// until the SQL row is available again.
@@ -1739,6 +1745,20 @@ public abstract class VoteCacheHandler {
 						// later state updates and deletion clean up both copies without
 						// collapsing separate identical rows.
 						sqlTwin.setTimedVoteCacheJsonKey(key);
+						if (vote.isDelayRejected() || sqlTwin.isDelayRejected()) {
+							// SQL may predate a rejection fence or its completion. Merge the
+							// irreversible decision and completion, then synchronize both copies
+							// before any receipt release or deletion.
+							if (vote.isDelayRejected()) {
+								sqlTwin.setUuid(vote.getUuid());
+								if (!vote.getMultiProxyOrigin().isBlank())
+									sqlTwin.setMultiProxyOrigin(vote.getMultiProxyOrigin());
+								sqlTwin.setProcessed(sqlTwin.isProcessed() || vote.isProcessed());
+							}
+							sqlTwin.markDelayRejected();
+							if (sqlTwin.isProcessed() && !sqlTwin.getMultiProxyOrigin().isBlank())
+								sqlTwin.setMultiProxyCompletionPending(true);
+						}
 					} else {
 						timeChangeQueue.add(vote);
 					}

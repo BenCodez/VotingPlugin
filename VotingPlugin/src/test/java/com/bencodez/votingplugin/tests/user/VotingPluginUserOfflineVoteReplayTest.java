@@ -41,6 +41,106 @@ import com.bencodez.votingplugin.votesites.VoteSiteManager;
 
 class VotingPluginUserOfflineVoteReplayTest {
 	@Test
+	void deniedAnySiteCompletesWithoutChangingSiteRewardSelectionOrDefaultOptions() {
+		AsyncReplayFixture fixture = asyncFixture();
+		org.mockito.ArgumentCaptor<RewardOptions> options = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+		CompletableFuture<Void> result = fixture.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		verify(fixture.plugin.getRewardHandler()).giveRewardAsync(eq(fixture.user),
+				org.mockito.ArgumentMatchers.any(YamlConfiguration.class), eq("AnySiteRewards"), options.capture());
+		assertFalse(options.getValue().isOnline());
+		assertFalse(options.getValue().isForceOffline());
+		assertFalse(options.getValue().isIgnoreRequirements());
+		// AdvancedCore represents a denied/cancelled reward as normal completion.
+		// No command effect is fabricated here: the caller continues the site chain.
+		fixture.anySiteRewards.complete(null);
+		result.join();
+		verify(fixture.site).giveRewardsAsync(fixture.user, false, false);
+		assertTrue(fixture.queued.get().isEmpty());
+	}
+
+	@Test
+	void anySiteOptionsDoNotShareCountBetweenPlayersOrLaterImmediateInvocations() {
+		AsyncReplayFixture first = asyncFixture();
+		AsyncReplayFixture second = asyncFixture();
+		doReturn("00000000-0000-0000-0000-000000000002").when(second.user).getUUID();
+		first.queued.set(new ArrayList<>(List.of("Site1", "Site1")));
+		first.user.offVoteWithCapturedTopVoterIgnoreAsync(false);
+		org.mockito.ArgumentCaptor<RewardOptions> firstOptions = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+		verify(first.plugin.getRewardHandler()).giveRewardAsync(eq(first.user),
+				org.mockito.ArgumentMatchers.any(YamlConfiguration.class), eq("AnySiteRewards"), firstOptions.capture());
+		second.user.offVoteWithCapturedTopVoterIgnoreAsync(false);
+		org.mockito.ArgumentCaptor<RewardOptions> secondOptions = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+		verify(second.plugin.getRewardHandler()).giveRewardAsync(eq(second.user),
+				org.mockito.ArgumentMatchers.any(YamlConfiguration.class), eq("AnySiteRewards"), secondOptions.capture());
+		assertEquals("2", firstOptions.getValue().getPlaceholders().get("votes"));
+		assertEquals("1", secondOptions.getValue().getPlaceholders().get("votes"));
+		first.anySiteRewards.complete(null);
+		second.anySiteRewards.complete(null);
+		first.user.sendVoteEffects(true);
+		org.mockito.ArgumentCaptor<RewardOptions> immediate = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+		verify(first.plugin.getRewardHandler()).giveReward(eq(first.user),
+				org.mockito.ArgumentMatchers.any(YamlConfiguration.class), eq("AnySiteRewards"), immediate.capture());
+		assertEquals("1", immediate.getValue().getPlaceholders().get("votes"));
+		assertEquals("2", firstOptions.getValue().getPlaceholders().get("votes"));
+	}
+
+	@Test
+	void capturedCountExpandsOneAnySiteCommandAndWaitsBeforeCommitting149MixedVotes() {
+		AsyncReplayFixture fixture = asyncFixture();
+		doReturn(true).when(fixture.user).isOnline();
+		ArrayList<String> captured = new ArrayList<>();
+		for (int i = 0; i < 149; i++) captured.add(i % 2 == 0 ? "Site1" : "Site2");
+		fixture.queued.set(captured);
+		when(fixture.plugin.getVoteSiteManager().resolveVoteSite("Site2", true)).thenReturn(fixture.site);
+		RewardHandler handler = fixture.plugin.getRewardHandler();
+		AtomicReference<RewardOptions> options = new AtomicReference<>();
+		ArrayList<String> dispatched = new ArrayList<>();
+		doAnswer(call -> {
+			options.set(call.getArgument(3));
+			dispatched.add(com.bencodez.advancedcore.api.messages.PlaceholderUtils.replacePlaceHolder(
+					"crate give %votes%", options.get().getPlaceholders()));
+			return fixture.anySiteRewards;
+		}).when(handler).giveRewardAsync(eq(fixture.user),
+				org.mockito.ArgumentMatchers.any(YamlConfiguration.class), eq("AnySiteRewards"),
+				org.mockito.ArgumentMatchers.any(RewardOptions.class));
+		CompletableFuture<Void> result = fixture.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		assertEquals(List.of("crate give 149"), dispatched);
+		assertEquals(captured, fixture.pending.get());
+		assertFalse(result.isDone());
+		verify(fixture.site, never()).giveRewardsAsync(fixture.user, false, false);
+		ArrayList<String> withArrival = new ArrayList<>(captured);
+		withArrival.add("Site1");
+		fixture.queued.set(withArrival);
+		assertEquals("149", options.get().getPlaceholders().get("votes"));
+		fixture.anySiteRewards.complete(null);
+		result.join();
+		assertEquals(List.of("Site1"), fixture.queued.get());
+		assertTrue(fixture.pending.get().isEmpty());
+		verify(fixture.site, org.mockito.Mockito.times(149)).giveRewardsAsync(fixture.user, false, false);
+	}
+
+	@Test
+	void immediateAnySiteCountIsOneWithoutChangingOnlineFlag() {
+		AsyncReplayFixture fixture = asyncFixture();
+		fixture.user.sendVoteEffects(true);
+		org.mockito.ArgumentCaptor<RewardOptions> options = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
+		verify(fixture.plugin.getRewardHandler()).giveReward(eq(fixture.user),
+				org.mockito.ArgumentMatchers.any(YamlConfiguration.class), eq("AnySiteRewards"), options.capture());
+		assertEquals("1", options.getValue().getPlaceholders().get("votes"));
+		assertTrue(options.getValue().isOnline());
+	}
+
+	@Test
+	void emptyQueueDoesNotEvaluateAnySite() {
+		AsyncReplayFixture fixture = asyncFixture();
+		fixture.queued.set(new ArrayList<>());
+		fixture.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture().join();
+		verify(fixture.plugin.getRewardHandler(), never()).giveRewardAsync(eq(fixture.user),
+				org.mockito.ArgumentMatchers.any(YamlConfiguration.class), eq("AnySiteRewards"),
+				org.mockito.ArgumentMatchers.any(RewardOptions.class));
+	}
+
+	@Test
 	void legacyEntryRetainsQueueAndPendingMarkerWhenRewardDeliveryFails() {
 		AsyncReplayFixture fixture = asyncFixture();
 		fixture.user.offVoteWithCapturedTopVoterIgnore(false);

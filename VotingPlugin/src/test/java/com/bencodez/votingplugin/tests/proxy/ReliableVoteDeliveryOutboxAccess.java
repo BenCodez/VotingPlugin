@@ -12,6 +12,7 @@ import com.bencodez.simpleapi.servercomm.codec.JsonEnvelope;
 /** Test-only forwarding access to the non-public production ReliableVoteDeliveryOutbox. */
 @SuppressWarnings({"unchecked", "rawtypes"})
 public final class ReliableVoteDeliveryOutboxAccess implements ReflectiveAccess.View {
+    public static final int MAX_ENTRIES_PER_SERVER = (Integer) ReflectiveAccess.field("com.bencodez.votingplugin.proxy.ReliableVoteDeliveryOutbox", "MAX_ENTRIES_PER_SERVER");
     public static final int MAX_UPDATE_ENTRIES = (Integer) ReflectiveAccess.field("com.bencodez.votingplugin.proxy.ReliableVoteDeliveryOutbox", "MAX_UPDATE_ENTRIES");
     public static final int MAX_DEFERRED_UPDATE_ENTRIES = (Integer) ReflectiveAccess.field("com.bencodez.votingplugin.proxy.ReliableVoteDeliveryOutbox", "MAX_DEFERRED_UPDATE_ENTRIES");
     private final Object delegate;
