@@ -172,46 +172,17 @@ class VelocityDatabaseDriverInstallerTest {
         assertTrue(messages.stream().anyMatch(s -> s.contains("not an approved build")));
     }
 
-    private com.google.gson.JsonObject release(String tag, String url) {
-        var release = new com.google.gson.JsonObject();
-        release.addProperty("draft", false);
-        release.addProperty("prerelease", false);
-        var asset = new com.google.gson.JsonObject();
-        asset.addProperty("name", "MySQLDriver-" + tag + ".jar");
-        asset.addProperty("browser_download_url", url);
-        var assets = new com.google.gson.JsonArray(); assets.add(asset);
-        release.add("assets", assets);
-        return release;
-    }
-
-    @Test void latestReleaseSelectionIsNotPinnedToVersionOne() throws Exception {
-        for (String version : List.of("1.0", "2.0")) {
-            String url = "https://github.com/BenCodez/MySQLDriver/releases/download/v" + version
-                    + "/MySQLDriver-" + version + ".jar";
-            assertEquals(java.net.URI.create(url), VelocityDatabaseDriverInstallerAccess.releaseArtifact(release(version, url)));
-        }
-    }
-
-    @Test void releaseMetadataCannotRedirectToUnrelatedArtifacts() {
-        for (String url : List.of("http://github.com/BenCodez/MySQLDriver/releases/download/v1.0/MySQLDriver-1.0.jar",
-                "https://example.com/MySQLDriver-1.0.jar",
-                "https://github.com/attacker/MySQLDriver/releases/download/v1.0/MySQLDriver-1.0.jar")) {
-            assertThrows(IOException.class, () -> VelocityDatabaseDriverInstallerAccess.releaseArtifact(release("1.0", url)));
-        }
-    }
-
-    @Test void missingAmbiguousAndUnpublishedReleaseAssetsFailClosed() {
-        String url = "https://github.com/BenCodez/MySQLDriver/releases/download/v1.0/MySQLDriver-1.0.jar";
-        var metadata = release("1.0", url);
-        metadata.getAsJsonArray("assets").add(metadata.getAsJsonArray("assets").get(0).deepCopy());
-        assertThrows(IOException.class, () -> VelocityDatabaseDriverInstallerAccess.releaseArtifact(metadata));
-        metadata.getAsJsonArray("assets").remove(1);
-        metadata.addProperty("prerelease", true);
-        assertThrows(IOException.class, () -> VelocityDatabaseDriverInstallerAccess.releaseArtifact(metadata));
-        metadata.addProperty("prerelease", false); metadata.addProperty("draft", true);
-        assertThrows(IOException.class, () -> VelocityDatabaseDriverInstallerAccess.releaseArtifact(metadata));
-        metadata.addProperty("draft", false); metadata.getAsJsonArray("assets").remove(0);
-        assertThrows(IOException.class, () -> VelocityDatabaseDriverInstallerAccess.releaseArtifact(metadata));
+    @Test void downloadsTheApprovedStandardJarDirectly() throws Exception {
+        var expected = java.net.URI.create(
+                "https://github.com/BenCodez/MySQLDriver/releases/download/v1.1/MySQLDriver-1.1.jar");
+        Response response = new Response(expected, 200, null);
+        Path stage = plugins.resolve("staged.tmp");
+        VelocityDatabaseDriverInstallerAccess.downloadRelease(stage, uri -> {
+            assertEquals(expected, uri);
+            return response;
+        });
+        assertArrayEquals(new byte[] { 42 }, Files.readAllBytes(stage));
+        assertTrue(response.disconnected);
     }
 
     private static class Response extends java.net.HttpURLConnection {
@@ -253,7 +224,7 @@ class VelocityDatabaseDriverInstallerTest {
     }
 
     @Test void redirectLoopsMissingLocationAndHttpFailureAreBounded() throws Exception {
-        var uri = VelocityDatabaseDriverInstallerAccess.LATEST_RELEASE;
+        var uri = java.net.URI.create("https://github.com/BenCodez/MySQLDriver/releases/download/v1.1/MySQLDriver-1.1.jar");
         Response loop = new Response(uri, 302, uri.toString());
         AtomicInteger attempts = new AtomicInteger();
         assertThrows(IOException.class, () -> VelocityDatabaseDriverInstallerAccess.request(uri, ignored -> {
