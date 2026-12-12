@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
@@ -170,6 +171,14 @@ class VelocityDatabaseDriverInstallerTest {
         assertFalse(ready(installer,config(DbType.MYSQL),true));
         assertFalse(Files.exists(plugins.resolve("MySQLDriver.jar")));
         assertTrue(messages.stream().anyMatch(s -> s.contains("not an approved build")));
+    }
+
+    @Test void newestTrustedReleaseUsesNumericOrderAndItsOwnDigest() {
+        var releases = Map.of("1.2", "older", "1.9", "previous", "1.10", "newest", "1.9.12", "patch");
+        assertEquals(Map.entry("1.10", "newest"),
+                VelocityDatabaseDriverInstallerAccess.newestTrustedRelease(releases));
+        assertEquals(Map.entry("1.9.12", "patch"),
+                VelocityDatabaseDriverInstallerAccess.newestTrustedRelease(Map.of("1.9.2", "older", "1.9.12", "patch")));
     }
 
     @Test void downloadsTheApprovedStandardJarDirectly() throws Exception {

@@ -7,7 +7,9 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -22,17 +24,18 @@ import com.google.gson.JsonParser;
 
 /** Startup-only provisioning; never loads JDBC code into a running proxy. */
 final class VelocityDatabaseDriverInstaller {
-    private static final String VERSION = "1.1";
     private static final String RELEASES = "https://github.com/BenCodez/MySQLDriver/releases/";
-    private static final String RELEASE = RELEASES + "tag/v" + VERSION;
-    private static final URI RELEASE_ARTIFACT = URI.create(
-            RELEASES + "download/v" + VERSION + "/MySQLDriver-" + VERSION + ".jar");
+    // Trust comes from VotingPlugin's reviewed catalog, not GitHub's Latest or its checksum assets.
+    // Add a release only after checking its standard JAR; remove versions that should no longer be trusted.
+    private static final Map<String, String> TRUSTED_RELEASES = Map.of(
+            "1.1", "89f33b8c6ab5778a6d8bfafcc4d9226ddfd3439460863e9bcf3209730ed92596");
+    private static final Map.Entry<String, String> TRUSTED_RELEASE = newestTrustedRelease(TRUSTED_RELEASES);
+    private static final String RELEASE = RELEASES + "tag/v" + TRUSTED_RELEASE.getKey();
+    private static final URI RELEASE_ARTIFACT = URI.create(RELEASES + "download/v" + TRUSTED_RELEASE.getKey()
+            + "/MySQLDriver-" + TRUSTED_RELEASE.getKey() + ".jar");
     static final String MYSQL = "com.mysql.cj.jdbc.Driver";
     static final String MARIADB = "org.mariadb.jdbc.Driver";
     static final String POSTGRESQL = "org.postgresql.Driver";
-    // Update VERSION and the standard JAR digest together when approving a release.
-    private static final Set<String> APPROVED_SHA256 = Set.of(
-            "89f33b8c6ab5778a6d8bfafcc4d9226ddfd3439460863e9bcf3209730ed92596");
     private static final long MAX_JAR = 32L * 1024 * 1024;
 
     interface DriverProbe { boolean available(String driver); }
@@ -43,13 +46,23 @@ final class VelocityDatabaseDriverInstaller {
     private final Set<String> approvedDigests;
 
     VelocityDatabaseDriverInstaller(DriverProbe probe, Downloader downloader) {
-        this(probe, downloader, APPROVED_SHA256);
+        this(probe, downloader, Set.of(TRUSTED_RELEASE.getValue()));
     }
 
     VelocityDatabaseDriverInstaller(DriverProbe probe, Downloader downloader, Set<String> approvedDigests) {
         this.probe = probe;
         this.downloader = downloader;
         this.approvedDigests = Set.copyOf(approvedDigests);
+    }
+
+    static Map.Entry<String, String> newestTrustedRelease(Map<String, String> releases) {
+        // Compare numeric version components, not lexicographic strings (1.10 > 1.9).
+        Comparator<String> order = Comparator.comparing((String version) -> java.lang.module.ModuleDescriptor.Version.parse(version))
+                .thenComparing(Comparator.naturalOrder());
+        return releases.entrySet().stream()
+                .max(Map.Entry.comparingByKey(order))
+                .map(entry -> Map.entry(entry.getKey(), entry.getValue()))
+                .orElseThrow(() -> new IllegalArgumentException("No trusted MySQLDriver release"));
     }
 
     boolean ready(List<MysqlConfig> configurations, boolean automatic, Path dataDirectory,

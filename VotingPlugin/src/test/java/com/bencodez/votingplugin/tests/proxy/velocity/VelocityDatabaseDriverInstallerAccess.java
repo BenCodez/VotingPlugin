@@ -8,6 +8,7 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import com.bencodez.simpleapi.sql.mysql.config.MysqlConfig;
@@ -31,6 +32,12 @@ public final class VelocityDatabaseDriverInstallerAccess implements ReflectiveAc
     public VelocityDatabaseDriverInstallerAccess(DriverProbe probe, Downloader downloader) { this(ReflectiveAccess.construct("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", new String[]{"DriverProbe", "Downloader"}, new Object[]{probe, downloader})); }
     public VelocityDatabaseDriverInstallerAccess(DriverProbe probe, Downloader downloader, Set<String> approvedDigests) { this(ReflectiveAccess.construct("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", new String[]{"DriverProbe", "Downloader", "Set"}, new Object[]{probe, downloader, approvedDigests})); }
     public boolean ready(List<MysqlConfig> configurations, boolean automatic, Path dataDirectory, Consumer<String> info, Consumer<String> warning) { return (Boolean) ReflectiveAccess.call("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", delegate, "ready", new String[]{"List", "boolean", "Path", "Consumer", "Consumer"}, new Object[]{configurations, automatic, dataDirectory, info, warning}); }
+
+    public static Map.Entry<String, String> newestTrustedRelease(Map<String, String> releases) {
+        return (Map.Entry<String, String>) ReflectiveAccess.call(
+                "com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", null,
+                "newestTrustedRelease", new String[]{"Map"}, new Object[]{releases});
+    }
 
     public static String sha256(Path file) throws IOException { return (String) ReflectiveAccess.call("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", null, "sha256", new String[]{"Path"}, new Object[]{file}); }
     public static void validate(Path jar, String requiredDriver) throws IOException { ReflectiveAccess.call("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", null, "validate", new String[]{"Path", "String"}, new Object[]{jar, requiredDriver}); }
