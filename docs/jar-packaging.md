@@ -31,8 +31,20 @@ VotingPlugin does not ship SQLite JDBC classes, native libraries, or nested
 SQLite driver JARs in any distribution. Its Maven SQLite dependency is test-only.
 The package checks reject bundled SQLite payloads and dangling JDBC services.
 
-Bukkit, Spigot, Paper and Folia use the platform's compatible SQLite driver, as in 7.1.1.
-If the platform lacks one, install `MySQLDriver-1.1.jar` in `plugins/` before startup.
+Bukkit, Spigot, Paper and Folia use the platform's SQLite driver when it is compatible
+and visible to the plugin. An installation that already supplies that driver does
+not need an extra provider JAR.
+
+Before upgrading any Bukkit-family installation using SQLite, install
+`MySQLDriver-1.1.jar` in `plugins/` if a compatible SQLite driver is not already
+visible to VotingPlugin. Install the provider before replacing VotingPlugin and fully
+restarting, and keep it installed across later restarts and upgrades. For an
+offline upgrade, obtain the provider and verify its release checksum beforehand.
+Keep `DataStorage: SQLITE`, the existing database and the existing configuration;
+this is not a storage conversion and does not require deleting cached data.
+Bukkit startup does not download the provider automatically. An old driver JAR in
+VotingPlugin's `libraries/` directory or a native-library path setting alone does
+not make the SQLite JDBC Java classes available to the plugin.
 
 On Velocity, automatic installation supports the MySQL, MariaDB and PostgreSQL JDBC
 drivers. When an installation needs one of these drivers and automatic installation
