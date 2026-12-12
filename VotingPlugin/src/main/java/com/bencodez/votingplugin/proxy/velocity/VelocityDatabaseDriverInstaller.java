@@ -22,16 +22,17 @@ import com.google.gson.JsonParser;
 
 /** Startup-only provisioning; never loads JDBC code into a running proxy. */
 final class VelocityDatabaseDriverInstaller {
-    static final String RELEASE = "https://github.com/BenCodez/MySQLDriver/releases/latest";
-    static final URI LATEST_RELEASE = URI.create("https://api.github.com/repos/BenCodez/MySQLDriver/releases/latest");
+    private static final String VERSION = "1.1";
+    private static final String RELEASES = "https://github.com/BenCodez/MySQLDriver/releases/";
+    private static final String RELEASE = RELEASES + "tag/v" + VERSION;
+    private static final URI RELEASE_ARTIFACT = URI.create(
+            RELEASES + "download/v" + VERSION + "/MySQLDriver-" + VERSION + ".jar");
     static final String MYSQL = "com.mysql.cj.jdbc.Driver";
     static final String MARIADB = "org.mariadb.jdbc.Driver";
     static final String POSTGRESQL = "org.postgresql.Driver";
-    // Approved official GitHub release v1.0. Trust is rooted in the VotingPlugin release,
-    // never in a checksum/manifest supplied by the artifact download endpoint.
-    // Review a new MySQLDriver release before adding its exact digest here.
+    // Update VERSION and the standard JAR digest together when approving a release.
     private static final Set<String> APPROVED_SHA256 = Set.of(
-            "8c86a9664e6f30d3394b8fb6fd04c1adcc8388d2a01724cb4015fe0a67329e54");
+            "89f33b8c6ab5778a6d8bfafcc4d9226ddfd3439460863e9bcf3209730ed92596");
     private static final long MAX_JAR = 32L * 1024 * 1024;
 
     interface DriverProbe { boolean available(String driver); }
@@ -196,14 +197,12 @@ final class VelocityDatabaseDriverInstaller {
         return bytes;
     }
 
-    /** Discover the latest release; executable admission still requires an embedded digest. */
-    static void downloadLatestRelease(Path destination) throws IOException {
-        URI artifact;
-        try (InputStream in = request(LATEST_RELEASE)) {
-            artifact = releaseArtifact(JsonParser.parseString(new String(boundedRead(in, 65536),
-                    java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject());
-        } catch (RuntimeException invalid) { throw new IOException("Invalid GitHub release metadata", invalid); }
-        try (InputStream in = request(artifact);
+    static void downloadRelease(Path destination) throws IOException {
+        downloadRelease(destination, target -> (HttpURLConnection) target.toURL().openConnection());
+    }
+
+    private static void downloadRelease(Path destination, ConnectionFactory connections) throws IOException {
+        try (InputStream in = request(RELEASE_ARTIFACT, connections);
                 var out = Files.newOutputStream(destination)) {
             byte[] buffer = new byte[8192];
             long bytes = 0;
@@ -217,37 +216,13 @@ final class VelocityDatabaseDriverInstaller {
         }
     }
 
-    static URI releaseArtifact(JsonObject release) throws IOException {
-        if (release.get("draft").getAsBoolean() || release.get("prerelease").getAsBoolean())
-            throw new IOException("Latest release is not a published stable release");
-        URI selected = null;
-        for (var element : release.getAsJsonArray("assets")) {
-            JsonObject asset = element.getAsJsonObject();
-            String name = asset.get("name").getAsString();
-            if (!name.matches("MySQLDriver(?:-[A-Za-z0-9_.-]+)?\\.jar")) continue;
-            URI uri = URI.create(asset.get("browser_download_url").getAsString());
-            if (!releaseEndpointAllowed(uri) || !"github.com".equalsIgnoreCase(uri.getHost())
-                    || uri.getQuery() != null || uri.getFragment() != null
-                    || !uri.getRawPath().matches("/BenCodez/MySQLDriver/releases/download/[A-Za-z0-9_.-]+/" + java.util.regex.Pattern.quote(name)))
-                throw new IOException("Invalid release artifact URL");
-            if (selected != null) throw new IOException("Ambiguous release artifacts");
-            selected = uri;
-        }
-        if (selected == null) throw new IOException("No MySQLDriver JAR in latest release");
-        return selected;
-    }
-
     interface ConnectionFactory { HttpURLConnection open(URI uri) throws IOException; }
 
     static boolean releaseEndpointAllowed(URI uri) {
         return "https".equalsIgnoreCase(uri.getScheme()) && uri.getUserInfo() == null
                 && (uri.getPort() == -1 || uri.getPort() == 443)
-                && (LATEST_RELEASE.equals(uri) || "github.com".equalsIgnoreCase(uri.getHost())
+                && ("github.com".equalsIgnoreCase(uri.getHost())
                         || "release-assets.githubusercontent.com".equalsIgnoreCase(uri.getHost()));
-    }
-
-    private static InputStream request(URI uri) throws IOException {
-        return request(uri, target -> (HttpURLConnection) target.toURL().openConnection());
     }
 
     static InputStream request(URI uri, ConnectionFactory connections) throws IOException {
