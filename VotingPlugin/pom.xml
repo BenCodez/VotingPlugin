@@ -17,6 +17,10 @@
         <maven.compiler.release>21</maven.compiler.release>
         <velocity.version>3.4.0</velocity.version>
         <neoforge.version>21.1.211</neoforge.version>
+        <!-- Explicit opt-in profiles deactivate the default profile; keep its metadata fallback. -->
+        <build.profile.id>default</build.profile.id>
+        <platform.main.enabled>false</platform.main.enabled>
+        <platform.neoforge.enabled>false</platform.neoforge.enabled>
     </properties>
     <build>
         <finalName>${packaged.jar.name}</finalName>
@@ -273,6 +277,12 @@
                     </execution>
                 </executions>
             </plugin>
+            <!-- Profile artifacts are derived after Shade, before package-phase validation. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.2.0</version>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
@@ -295,6 +305,10 @@
                             <reportsDirectory>${project.build.directory}/packaged-artifact-reports</reportsDirectory>
                             <systemPropertyVariables>
                                 <votingplugin.packagedJar>${project.build.directory}/${packaged.jar.name}.jar</votingplugin.packagedJar>
+                                <votingplugin.mainJar>${project.build.directory}/${packaged.jar.name}-main.jar</votingplugin.mainJar>
+                                <votingplugin.neoForgeJar>${project.build.directory}/${packaged.jar.name}-neoforge.jar</votingplugin.neoForgeJar>
+                                <votingplugin.testMainArtifact>${platform.main.enabled}</votingplugin.testMainArtifact>
+                                <votingplugin.testNeoForgeArtifact>${platform.neoforge.enabled}</votingplugin.testNeoForgeArtifact>
                             </systemPropertyVariables>
                         </configuration>
                     </execution>
@@ -581,6 +595,101 @@
         </dependency>
     </dependencies>
     <profiles>
+        <profile>
+            <id>platform-main</id>
+            <properties>
+                <platform.main.enabled>true</platform.main.enabled>
+                <!-- Never feed a previously shaded JAR back through Shade. -->
+                <maven.jar.forceCreation>true</maven.jar.forceCreation>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-jar-plugin</artifactId>
+                        <version>3.5.1</version>
+                        <configuration>
+                            <archive><manifestEntries>
+                                <paperweight-mappings-namespace>mojang</paperweight-mappings-namespace>
+                            </manifestEntries></archive>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-antrun-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>attach-platform-main</id>
+                                <phase>package</phase>
+                                <goals><goal>run</goal></goals>
+                                <configuration>
+                                    <target>
+                                        <delete file="${project.build.directory}/${packaged.jar.name}-main.jar" />
+                                        <zip destfile="${project.build.directory}/${packaged.jar.name}-main.jar"
+                                             encoding="UTF-8" zip64Mode="as-needed" duplicate="fail">
+                                            <zipfileset src="${project.build.directory}/${packaged.jar.name}.jar"
+                                                        includes="META-INF/MANIFEST.MF" />
+                                            <zipfileset src="${project.build.directory}/${packaged.jar.name}.jar"
+                                                        excludes="META-INF/MANIFEST.MF,com/bencodez/votingplugin/neoforge/**,META-INF/neoforge.mods.toml" />
+                                        </zip>
+                                        <attachartifact file="${project.build.directory}/${packaged.jar.name}-main.jar"
+                                                        classifier="main" type="jar" />
+                                    </target>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <profile>
+            <id>platform-neoforge</id>
+            <properties>
+                <platform.neoforge.enabled>true</platform.neoforge.enabled>
+                <!-- Never feed a previously shaded JAR back through Shade. -->
+                <maven.jar.forceCreation>true</maven.jar.forceCreation>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-jar-plugin</artifactId>
+                        <version>3.5.1</version>
+                        <configuration>
+                            <archive><manifestEntries>
+                                <paperweight-mappings-namespace>mojang</paperweight-mappings-namespace>
+                            </manifestEntries></archive>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-antrun-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>attach-platform-neoforge</id>
+                                <phase>package</phase>
+                                <goals><goal>run</goal></goals>
+                                <configuration>
+                                    <target>
+                                        <delete file="${project.build.directory}/${packaged.jar.name}-neoforge.jar" />
+                                        <zip destfile="${project.build.directory}/${packaged.jar.name}-neoforge.jar"
+                                             encoding="UTF-8" zip64Mode="as-needed" duplicate="fail">
+                                            <zipfileset src="${project.build.directory}/${packaged.jar.name}.jar"
+                                                        includes="META-INF/MANIFEST.MF" />
+                                            <zipfileset src="${project.build.directory}/${packaged.jar.name}.jar"
+                                                        excludes="META-INF/MANIFEST.MF,plugin.yml,bungee.yml,velocity-plugin.json" />
+                                        </zip>
+                                        <attachartifact file="${project.build.directory}/${packaged.jar.name}-neoforge.jar"
+                                                        classifier="neoforge" type="jar" />
+                                    </target>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
         <profile>
             <id>default</id>
             <properties>

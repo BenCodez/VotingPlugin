@@ -271,6 +271,58 @@ public class PackagedArtifactTest {
         }
     }
 
+    @Test
+    void mainProfilePreservesEveryUnrelatedEntry() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                Boolean.getBoolean("votingplugin.testMainArtifact"), "Main profile is opt-in");
+        assertPlatformSubset("votingplugin.mainJar", name ->
+                name.startsWith("com/bencodez/votingplugin/neoforge/")
+                        || name.equals("META-INF/neoforge.mods.toml"));
+    }
+
+    @Test
+    void neoForgeProfileOnlyChangesPlatformDiscovery() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                Boolean.getBoolean("votingplugin.testNeoForgeArtifact"), "NeoForge profile is opt-in");
+        assertPlatformSubset("votingplugin.neoForgeJar", name ->
+                name.equals("plugin.yml") || name.equals("bungee.yml")
+                        || name.equals("velocity-plugin.json"));
+    }
+
+    private static void assertPlatformSubset(String property,
+            java.util.function.Predicate<String> excluded) throws Exception {
+        Path original = packagedJar();
+        Path selected = Path.of(System.getProperty(property));
+        assertTrue(Files.isRegularFile(selected), "Requested platform artifact must be produced");
+        try (JarFile before = new JarFile(original.toFile()); JarFile after = new JarFile(selected.toFile())) {
+            var expected = before.stream().filter(entry -> !excluded.test(entry.getName()))
+                    .map(java.util.zip.ZipEntry::getName).collect(java.util.stream.Collectors.toSet());
+            var entries = after.stream().map(java.util.zip.ZipEntry::getName).toList();
+            assertEquals(entries.size(), new java.util.HashSet<>(entries).size());
+            assertEquals(expected, new java.util.HashSet<>(entries));
+            String version = new String(after.getInputStream(after.getEntry("votingpluginversion.yml"))
+                    .readAllBytes(), StandardCharsets.UTF_8);
+            assertFalse(version.contains("${build.profile.id}"), "Profile metadata must be resolved");
+            for (String name : expected) {
+                try (var input = before.getInputStream(before.getEntry(name));
+                        var output = after.getInputStream(after.getEntry(name))) {
+                    byte[] retained = output.readAllBytes();
+                    assertArrayEquals(input.readAllBytes(), retained, name);
+                    if (property.equals("votingplugin.mainJar") && name.endsWith(".class")) {
+                        assertFalse(new String(retained, StandardCharsets.ISO_8859_1)
+                                .contains("com/bencodez/votingplugin/neoforge/"),
+                                "Retained classes must not link to the removed adapter: " + name);
+                    }
+                }
+            }
+            assertEquals(before.getComment(), after.getComment());
+            assertNotNull(after.getManifest());
+        }
+        try (var input = new java.util.jar.JarInputStream(Files.newInputStream(selected))) {
+            assertNotNull(input.getManifest(), "Streaming readers must see the original manifest");
+        }
+    }
+
     private static Path packagedJar() {
         String configured = System.getProperty("votingplugin.packagedJar");
         assumeTrue(configured != null, "Packaged artifact is available only in the package lifecycle");
