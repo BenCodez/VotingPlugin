@@ -200,6 +200,8 @@
                                     <exclude>org.slf4j:*</exclude>
                                     <!-- SimpleAPI's JDK-only TLS identity does not need an external provider. -->
                                     <exclude>org.bouncycastle:*</exclude>
+                                    <!-- SQLite is always supplied by the platform or an external driver provider. -->
+                                    <exclude>org.xerial:sqlite-jdbc</exclude>
                                 </excludes>
                             </artifactSet>
                             <minimizeJar>false</minimizeJar>
@@ -227,24 +229,6 @@
                                     </excludes>
                                 </filter>
                                 <filter>
-                                    <artifact>org.xerial:sqlite-jdbc</artifact>
-                                    <excludes>
-                                        <!-- Keep the common Linux x86_64 native for offline startup. Other
-                                             targets are fetched with a pinned digest only when SQLite is selected. -->
-                                        <exclude>org/sqlite/native/FreeBSD/**</exclude>
-                                        <exclude>org/sqlite/native/Linux-Musl/**</exclude>
-                                        <exclude>org/sqlite/native/Linux/aarch64/**</exclude>
-                                        <exclude>org/sqlite/native/Linux/arm/**</exclude>
-                                        <exclude>org/sqlite/native/Linux/armv6/**</exclude>
-                                        <exclude>org/sqlite/native/Linux/armv7/**</exclude>
-                                        <exclude>org/sqlite/native/Linux/ppc64/**</exclude>
-                                        <exclude>org/sqlite/native/Linux/riscv64/**</exclude>
-                                        <exclude>org/sqlite/native/Linux/x86/**</exclude>
-                                        <exclude>org/sqlite/native/Mac/**</exclude>
-                                        <exclude>org/sqlite/native/Windows/**</exclude>
-                                    </excludes>
-                                </filter>
-                                <filter>
                                     <artifact>*:*</artifact>
                                     <excludes>
                                         <!-- AdvancedCore and SimpleAPI also embed these classes. -->
@@ -252,10 +236,14 @@
                                         <exclude>org/checkerframework/**</exclude>
                                         <!-- Compile-time-only JSpecify classes are not required by the runtime. -->
                                         <exclude>org/jspecify/**</exclude>
+                                        <!-- Also fence driver payloads embedded by upstream shaded producers. -->
+                                        <exclude>org/sqlite/**</exclude>
+                                        <exclude>META-INF/maven/org.xerial/sqlite-jdbc/**</exclude>
+                                        <exclude>**/sqlite-jdbc*.jar</exclude>
                                         <!-- The final universal plugin is not a multi-release JAR. -->
                                         <exclude>META-INF/versions/**</exclude>
                                         <exclude>META-INF/services/org.slf4j.spi.SLF4JServiceProvider</exclude>
-                                        <!-- Keep non-POM runtime metadata such as sqlite-jdbc's VERSION fallback. -->
+                                        <!-- Keep non-POM runtime metadata from bundled dependencies. -->
                                         <exclude>META-INF/maven/**/pom.xml</exclude>
                                         <exclude>META-INF/maven/**/pom.properties</exclude>
                                         <exclude>META-INF/*.SF</exclude>
@@ -402,6 +390,7 @@
             <groupId>org.xerial</groupId>
             <artifactId>sqlite-jdbc</artifactId>
             <version>3.53.4.0</version>
+            <scope>test</scope>
             <exclusions>
                 <exclusion>
                     <groupId>org.checkerframework</groupId>

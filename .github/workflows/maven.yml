@@ -33,6 +33,7 @@ jobs:
           mvn -B -f VotingPlugin/pom.xml -Pdeploy-snapshot -Dbuild.number=98765 -DskipTests package
           test -s "$artifact"
           unzip -t "$artifact" >/dev/null
+          mvn -B -f VotingPlugin/pom.xml -Pdeploy-snapshot -Dbuild.number=98765 surefire:test@packaged-artifact-test
           echo "Verified numbered snapshot artifact: $artifact"
 
   dependency-submission:
