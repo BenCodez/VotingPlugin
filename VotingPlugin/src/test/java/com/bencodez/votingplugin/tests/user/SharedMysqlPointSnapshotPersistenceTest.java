@@ -34,6 +34,7 @@ import com.bencodez.simpleapi.sql.data.DataValueInt;
 class SharedMysqlPointSnapshotPersistenceTest {
     @Test
     void committedJdbcBalanceIsPublishedToWorkerAndMainReadsAndSurvivesReconnect() throws Exception {
+        com.bencodez.votingplugin.tests.neoforge.NeoForgeRuntimeAccess.prepareNativeForTestFork();
         Path file = Files.createTempFile("vp-points-snapshot-", ".db");
         String url = "jdbc:sqlite:" + file;
         UUID uuid = UUID.randomUUID();
