@@ -463,7 +463,7 @@ public class VotingPluginVelocity {
 				Class.forName(driver, true, com.bencodez.simpleapi.sql.mysql.ConnectionManager.class.getClassLoader());
 				return true;
 			} catch (ClassNotFoundException missing) { return false; }
-		}, VelocityDatabaseDriverInstaller::downloadLatestRelease).ready(connections,
+		}, VelocityDatabaseDriverInstaller::downloadRelease).ready(connections,
 				config.getAutoDownloadMissingDatabaseDriver(), dataDirectory, logger::info, logger::warn);
 	}
 
