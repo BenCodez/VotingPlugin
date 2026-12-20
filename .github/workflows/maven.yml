@@ -48,15 +48,25 @@ jobs:
           distribution: 'temurin'
       - name: Package VotingPlugin for Spigot
         run: mvn -B -ntp -f VotingPlugin/pom.xml -DskipTests package
-      - name: Build Spigot 1.21.8
+      - name: Set up JDK 25 for BuildTools and Spigot
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+      - name: Build Spigot 26.4.1
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
           mkdir buildtools
           cd buildtools
           curl -fsSL --retry 3 -o BuildTools.jar https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar
-          java -jar BuildTools.jar --rev 1.21.8
-          test -s spigot-1.21.8.jar
+          # Retry a transient upstream version lookup failure once.
+          java -jar BuildTools.jar --rev 26.4.1 2>&1 | tee build.log || {
+            grep -Eq "HTTP response code: 5[0-9]{2} .*hub.spigotmc.org/versions/" build.log || exit 1
+            sleep 15
+            java -jar BuildTools.jar --rev 26.4.1
+          }
+          test -s spigot-26.4.1.jar
       - name: Check votes, points, reload and persistence
         timeout-minutes: 12
         run: |
@@ -64,7 +74,7 @@ jobs:
           server="$RUNNER_TEMP/spigot"
           mkdir -p "$server/plugins"
           cp VotingPlugin/target/VotingPlugin.jar "$server/plugins/"
-          cp "$RUNNER_TEMP/buildtools/spigot-1.21.8.jar" "$server/spigot.jar"
+          cp "$RUNNER_TEMP/buildtools/spigot-26.4.1.jar" "$server/spigot.jar"
           cd "$server"
           trap 'tail -n 100 boot-*.log' ERR
           python3 "$GITHUB_WORKSPACE/.github/spigot/smoke.py"
