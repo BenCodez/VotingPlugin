@@ -35,6 +35,40 @@ jobs:
           unzip -t "$artifact" >/dev/null
           echo "Verified numbered snapshot artifact: $artifact"
 
+  spigot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - name: Package VotingPlugin for Spigot
+        run: mvn -B -ntp -f VotingPlugin/pom.xml -DskipTests package
+      - name: Build Spigot 1.21.4
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir buildtools
+          cd buildtools
+          curl -fsSL --retry 3 -o BuildTools.jar https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar
+          java -jar BuildTools.jar --rev 1.21.4
+          test -s spigot-1.21.4.jar
+      - name: Check votes, points, reload and persistence
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          server="$RUNNER_TEMP/spigot"
+          mkdir -p "$server/plugins"
+          cp VotingPlugin/target/VotingPlugin.jar "$server/plugins/"
+          cp "$RUNNER_TEMP/buildtools/spigot-1.21.4.jar" "$server/spigot.jar"
+          cd "$server"
+          trap 'tail -n 100 boot-*.log' ERR
+          python3 "$GITHUB_WORKSPACE/.github/spigot/smoke.py"
+
   dependency-submission:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
