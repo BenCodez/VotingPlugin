@@ -39,6 +39,14 @@ data directory. Keep the signing file private and only on the proxy; never copy
 it or configure the network-wide `secretkey.key` as this key. The plugin does not
 generate, download or enroll these keys automatically.
 
+Before rotating or removing a signing key or renaming the proxy, pause new votes and drain
+the proxy vote cache, retry queues and delivery outbox. Reload refuses these changes while
+votes remain pending because another target can depend on an earlier issuer. A failed
+preflight retains the installed identity and signing keys. Restore the original files
+before restarting after a refused reload. A cold start cannot recover a deleted private key.
+Proxy and signed backend names must start with an ASCII letter or digit and may contain
+letters, digits, dots, underscores and hyphens up to 64 characters.
+
 The proxy signs the complete outbound envelope, including any encrypted payload,
 schema, subchannel, exact backend identity, proxy identity, transport domain and
 issuance time. NeoForge verifies that proof before decryption or durable vote

@@ -119,6 +119,26 @@ public class VoteCacheHandlerVoteIdTest {
 	}
 
 	@Test
+	public void legacyTwinMatchesOnlyEquivalentNormalizedPayload() throws Exception {
+		var owner = newHandler(mock(BungeeJsonVoteCache.class));
+		var totals = new com.bencodez.votingplugin.proxy.VoteTotalsSnapshot(1, 2, 3, 4, 5, 6, 7, 8);
+		String plain = totals.toStorageString();
+		totals.setLocalProxyOrigin(true);
+		var emergency = new OfflineBungeeVote(null, "Alex", "uuid", "Service", 2000L, true,
+				totals.toStorageString() + "//vp-occurrence-time:1234");
+		emergency.setCachedBatchSourceRowId(42);
+		var match = VoteCacheHandler.class.getDeclaredMethod("matchesSqlBatchTwin",
+				OfflineBungeeVote.class, OfflineBungeeVote.class, int.class);
+		match.setAccessible(true);
+		for (long time : List.of(1234L, 1235L)) {
+			var sql = new OfflineBungeeVote(null, "Alex", "uuid", "Service", 2000L, true,
+					plain + "//vp-occurrence-time:" + time);
+			assertEquals(time == 1234L, match.invoke(owner, emergency, sql, 42));
+			assertEquals(false, match.invoke(owner, emergency, sql, 43));
+		}
+	}
+
+	@Test
 	public void legacySqlProofCannotSurviveActualEmergencyTwinAndRestart() throws Exception {
 		for (boolean realVote : List.of(false, true)) {
 			Path folder = tempDir.resolve(Boolean.toString(realVote));
@@ -152,11 +172,13 @@ public class VoteCacheHandlerVoteIdTest {
 			var accepts = proxyType.getDeclaredMethod("hasLocalOriginProof", VoteTimeQueue.class);
 			accepts.setAccessible(true);
 			assertTrue((boolean) accepts.invoke(proxy, original), "positive control: captured real admission proof");
-			String wrapped = legacyForwardedTotals(original.getTotals(), realVote);
+			String tagged = com.bencodez.votingplugin.proxy.VoteOccurrenceMetadata.store(original.getTotals(), 1234L);
+			String wrapped = legacyForwardedTotals(tagged, realVote);
 			original.setTotals(wrapped);
 			var platform = mock(VotingPluginBungee.class);
 			when(platform.getDataFolder()).thenReturn(folder.toFile());
 			var disk = new BungeeJsonVoteCache(platform);
+			disk.markEmergencyJournalUsed();
 			disk.addTimedVote(0, original);
 			disk.save();
 			var sqlOwner = newMysqlEnabledLoadHandler(disk);
@@ -168,6 +190,9 @@ public class VoteCacheHandlerVoteIdTest {
 			setPrivateField(sqlOwner, "timedVoteCacheTable", table);
 			sqlOwner.load();
 			var loaded = sqlOwner.getTimeChangeQueue().element();
+			assertEquals(1, sqlOwner.getTimeChangeQueue().size());
+			assertEquals("0", loaded.getTimedVoteCacheJsonKey());
+			assertEquals(3, loaded.getTimedVoteCacheRowId());
 			assertTrue(sqlOwner.updateTimeVote(loaded), "confirmed SQL update also persists actual emergency twin");
 			var privateOwner = newHandler(new BungeeJsonVoteCache(platform));
 			privateOwner.load();
@@ -176,7 +201,8 @@ public class VoteCacheHandlerVoteIdTest {
 			assertEquals(Boolean.toString(realVote), decoded[0]);
 			recovered.setTotals(decoded[1]);
 			recovered.setRealVote(Boolean.parseBoolean(decoded[0]));
-			assertEquals(numeric, recovered.getTotals());
+			assertEquals(1234L, recovered.getCanonicalOccurrenceTime());
+			assertEquals(com.bencodez.votingplugin.proxy.VoteOccurrenceMetadata.store(numeric, 1234L), recovered.getTotals());
 			assertEquals(id, recovered.getVoteId());
 			assertFalse((boolean) accepts.invoke(proxy, recovered), "shared bytes must not regain signing authority");
 		}

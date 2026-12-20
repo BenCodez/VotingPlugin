@@ -25,6 +25,7 @@ import com.bencodez.simpleapi.sql.mysql.MySQL;
 import com.bencodez.simpleapi.sql.mysql.config.MysqlConfig;
 import com.bencodez.votingplugin.proxy.OfflineBungeeVote;
 import com.bencodez.votingplugin.proxy.VoteTotalsSnapshot;
+import com.bencodez.votingplugin.proxy.VoteOccurrenceMetadata;
 import com.bencodez.votingplugin.proxy.VotingPluginProxy;
 import com.bencodez.votingplugin.timequeue.VoteTimeQueue;
 import com.bencodez.votingplugin.util.DurableFiles;
@@ -746,7 +747,8 @@ public abstract class VoteCacheHandler {
 				&& Objects.equals(emergency.getPlayerName(), sql.getPlayerName())
 				&& Objects.equals(emergency.getUuid(), sql.getUuid())
 				&& Objects.equals(emergency.getService(), sql.getService()) && emergency.getTime() == sql.getTime()
-				&& emergency.isRealVote() == sql.isRealVote() && Objects.equals(emergency.getText(), sql.getText());
+				&& emergency.isRealVote() == sql.isRealVote() && Objects.equals(
+						withoutSharedAdmissionAuthority(emergency.getText()), withoutSharedAdmissionAuthority(sql.getText()));
 	}
 
 	private boolean sameStoredLegacyPayload(DataNode data, OfflineBungeeVote vote) {
@@ -2070,7 +2072,7 @@ public abstract class VoteCacheHandler {
 		VoteTotalsSnapshot totals = VoteTotalsSnapshot.parseStorage(inner);
 		if (!totals.isLocalProxyOrigin()) return stored;
 		totals.setLocalProxyOrigin(false);
-		String cleared = totals.toStorageString();
+		String cleared = VoteOccurrenceMetadata.preserve(inner, totals.toStorageString());
 		// Preserve every legacy real/test-vote classification, including nested
 		// wrappers that may otherwise be unwrapped across successive retries.
 		for (int i = forwardedFlags.size() - 1; i >= 0; i--) {
@@ -2282,6 +2284,12 @@ public abstract class VoteCacheHandler {
 				};
 			}
 		}
+	}
+
+	/** A reload must preserve the signing authority of retained votes in every cache lane. */
+	public synchronized boolean hasPendingOriginVotes() {
+		return !timeChangeQueue.isEmpty() || cachedVotes.values().stream().anyMatch(rows -> !rows.isEmpty())
+				|| cachedOnlineVotes.values().stream().anyMatch(rows -> !rows.isEmpty());
 	}
 
 	/**

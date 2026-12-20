@@ -62,6 +62,7 @@ class ProxyOriginProducerTest {
         Object captured = ReflectiveAccess.call(VotingPluginProxy.class.getName(), proxy,
                 "createProxyOriginSigners", new String[] {"BungeeMethod"}, new Object[] {BungeeMethod.MYSQL});
         set("proxyOriginSigners", captured);
+        set("installedProxyName", "proxy-test");
         set("sharedTransportAuthenticator", membership);
         // Publication must use captured key bytes, not perform file I/O in a send callback.
         Files.delete(directory.resolve("synthetic-proxy-private.key"));
@@ -584,7 +585,64 @@ class ProxyOriginProducerTest {
                 "the complete emergency storage representation must retain finalized authority");
     }
 
+    @Test void failedLegacyPartyAttemptRetainsOriginalIdAndUnknownOccurrence() throws Exception {
+        proxy = spy(proxy);
+        set("proxyOriginSigners", Map.of());
+        set("installedProxyName", null);
+        var cache = durableCache();
+        set("voteCacheHandler", cache);
+        set("enabled", true);
+        proxy.setMethod(BungeeMethod.MYSQL);
+        proxy.setPlayerOnline(false);
+        when(proxy.getConfig().getOnlineMode()).thenReturn(true);
+        when(proxy.getConfig().getBlockedServers()).thenReturn(List.of());
+        var scheduler = mock(java.util.concurrent.ScheduledExecutorService.class);
+        proxy.setSchedulerForTest(scheduler);
+        doThrow(new IllegalStateException("synthetic party failure")).when(proxy).addVoteParty();
+        var method = VotingPluginProxy.class.getDeclaredMethod("receiveLegacyForward", String.class,
+                String.class, boolean.class, boolean.class, long.class, VoteTotalsSnapshot.class, String.class);
+        method.setAccessible(true);
+        method.invoke(proxy, "Alex", "fixture-site", false, true, 1234L, new VoteTotalsSnapshot(),
+                java.util.UUID.randomUUID().toString());
+        var row = cache.getTimeChangeQueue().element();
+        assertNotNull(row.getVoteId());
+        assertTrue(row.isVotePartyApplied());
+        verify(scheduler).schedule(any(Runnable.class), eq(0L), eq(java.util.concurrent.TimeUnit.SECONDS));
+        var restored = durableCache();
+        restored.load();
+        var saved = restored.getTimeChangeQueue().element();
+        assertEquals(row.getVoteId(), saved.getVoteId());
+        assertTrue(saved.isVotePartyApplied());
+        assertFalse(saved.isRealVote());
+        assertEquals(-1L, saved.getCanonicalOccurrenceTime());
+    }
+
+    @Test void pendingVotePreventsIssuerRotationAndRemoval() throws Exception {
+        var cache = durableCache();
+        set("voteCacheHandler", cache);
+        when(proxy.getConfig().getBungeeMethod()).thenReturn("MYSQL");
+        assertTrue(cache.addTimeVoteToCache(new com.bencodez.votingplugin.timequeue.VoteTimeQueue(
+                java.util.UUID.randomUUID(), "Alex", "site", 2000L)));
+        NeoForgeProxyOriginFixture.create(directory);
+        assertThrows(IllegalStateException.class, proxy::validateReplacementTransportSecurity);
+        when(proxy.getConfig().getSpigotServerConfiguration("backend-test")).thenReturn(Map.of());
+        assertThrows(IllegalStateException.class, proxy::validateReplacementTransportSecurity);
+    }
+
+    @Test void invalidSigningNamesFailBeforeReplacement() throws Exception {
+        NeoForgeProxyOriginFixture.create(directory);
+        when(proxy.getConfig().getBungeeMethod()).thenReturn("MYSQL");
+        when(proxy.getConfig().getProxyServerName()).thenReturn("invalid name");
+        assertThrows(IllegalArgumentException.class, proxy::validateReplacementTransportSecurity);
+        when(proxy.getConfig().getProxyServerName()).thenReturn("proxy-test");
+        when(proxy.getConfig().getSpigotServers()).thenReturn(List.of("invalid backend"));
+        when(proxy.getConfig().getSpigotServerConfiguration("invalid backend")).thenReturn(
+                Map.of("ProxySigningKeyFile", "synthetic-proxy-private.key"));
+        assertThrows(IllegalArgumentException.class, proxy::validateReplacementTransportSecurity);
+    }
+
     @Test void invalidConfiguredKeyCannotReplaceCapturedWorkingAuthority() throws Exception {
+        when(proxy.getConfig().getProxyServerName()).thenReturn("replacement-proxy");
         when(proxy.getConfig().getSpigotServerConfiguration("backend-test"))
                 .thenReturn(Map.of("ProxySigningKeyFile", "missing.key"));
         assertThrows(IllegalStateException.class, () -> ReflectiveAccess.call(VotingPluginProxy.class.getName(), proxy,

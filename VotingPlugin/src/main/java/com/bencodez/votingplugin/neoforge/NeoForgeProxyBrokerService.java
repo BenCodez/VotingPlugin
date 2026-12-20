@@ -115,23 +115,18 @@ final class NeoForgeProxyBrokerService implements NeoForgeProxyTransport {
         try {
             JsonEnvelope envelope = NeoForgeProxyEnvelopeCodec.decode(payload);
             String sender = envelope.getFields().get(SharedTransportEnvelopeAuthenticator.K_SENDER);
-            var verified = authenticator.verify(envelope, domain, inboundTopic);
-            if (!verified.accepted() || (!verified.unsignedCompatibility()
-                    && !configuration.proxyName().equals(sender))) {
-                warnInvalid();
-                return;
-            }
-            var verifiedOrigin = origin.verify(verified.envelope(),
-                    domain == Domain.REDIS_PROXY_BACKEND ? ProxyOriginEnvelopeSignature.Domain.REDIS
-                            : ProxyOriginEnvelopeSignature.Domain.MQTT,
-                    configuration.proxyName(), configuration.server());
-            if (verifiedOrigin == null) { warnInvalid(); return; }
-            var decrypted = encryption.decrypt(verifiedOrigin);
-            if (!decrypted.accepted()) {
-                warnInvalid();
-                return;
-            }
-            messages.receive(decrypted.envelope());
+            var verified = authenticator.verifyAuthorized(envelope, domain, inboundTopic, membership -> {
+                if (!membership.unsignedCompatibility() && !configuration.proxyName().equals(sender)) return null;
+                var signed = origin.verify(membership.envelope(),
+                        domain == Domain.REDIS_PROXY_BACKEND ? ProxyOriginEnvelopeSignature.Domain.REDIS
+                                : ProxyOriginEnvelopeSignature.Domain.MQTT,
+                        configuration.proxyName(), configuration.server());
+                if (signed == null) return null;
+                var decrypted = encryption.decrypt(signed);
+                return decrypted.accepted() ? decrypted.envelope() : null;
+            });
+            if (!verified.accepted()) { warnInvalid(); return; }
+            messages.receive(verified.envelope());
         } catch (IOException | RuntimeException invalid) {
             warnInvalid();
         }

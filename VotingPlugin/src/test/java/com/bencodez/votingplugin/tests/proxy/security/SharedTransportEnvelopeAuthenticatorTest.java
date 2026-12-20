@@ -47,6 +47,17 @@ class SharedTransportEnvelopeAuthenticatorTest {
 	}
 
 	@Test
+	void rejectedAuthorizationDoesNotConsumeTheMessageId() {
+		var auth = authenticator();
+		var domain = Domain.REDIS_PROXY_BACKEND;
+		var signed = auth.sign(JsonEnvelope.builder("vote").build(), domain, "proxy", "channel");
+		assertFalse(auth.verifyAuthorized(signed, domain, "channel", ignored -> null).accepted());
+		assertEquals(0, auth.replayEntryCount());
+		assertTrue(auth.verify(signed, domain, "channel").accepted());
+		assertEquals(Rejection.REPLAY, auth.verify(signed, domain, "channel").rejection());
+	}
+
+	@Test
 	void authenticatesAndStripsTransportMetadata() {
 		SharedTransportEnvelopeAuthenticator authenticator = authenticator();
 		JsonEnvelope original = JsonEnvelope.builder(VotingPluginWire.SUB_VOTE).put("player", "Alex")

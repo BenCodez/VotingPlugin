@@ -165,12 +165,21 @@ public final class ProxyOriginEnvelopeSignature {
         });
     }
 
-    private static byte[] canonical(JsonEnvelope envelope, Map<String, String> fields,
-            Domain domain, String proxy, String target) {
-        if (domain == null || proxy == null || !proxy.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    public boolean sameSigningKey(ProxyOriginEnvelopeSignature other) {
+        return signingKey != null && other != null && signingKey.equals(other.signingKey);
+    }
+
+    public static void validateIdentities(String proxy, String target) {
+        if (proxy == null || !proxy.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
                 || target == null || !target.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")) {
             throw new IllegalArgumentException("Invalid proxy origin binding");
         }
+    }
+
+    private static byte[] canonical(JsonEnvelope envelope, Map<String, String> fields,
+            Domain domain, String proxy, String target) {
+        if (domain == null) throw new IllegalArgumentException("Missing proxy origin domain");
+        validateIdentities(proxy, target);
         try {
             var bytes = new ByteArrayOutputStream();
             var output = new DataOutputStream(bytes);

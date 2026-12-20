@@ -19,7 +19,6 @@ import com.bencodez.advancedcore.core.user.storage.sql.SqlBackendLogger;
 import com.bencodez.advancedcore.core.user.storage.sql.SqlUserBackend;
 import com.bencodez.advancedcore.core.user.storage.sql.SqlUserBackendFactory;
 import com.bencodez.votingplugin.core.vote.SharedVoteIdentity;
-import com.bencodez.votingplugin.util.SqliteNativeLibrary;
 
 /** Owns NeoForge bootstrap, proxy ingress and reward resources. */
 public final class NeoForgeRuntime implements AutoCloseable {
@@ -134,9 +133,14 @@ public final class NeoForgeRuntime implements AutoCloseable {
         if (!"SQLITE".equalsIgnoreCase(storageMode)) {
             throw new IOException("NeoForge supports only SQLITE; configured: " + storageMode);
         }
+        try {
+            Class.forName("org.sqlite.JDBC", true, NeoForgeRuntime.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError failure) {
+            throw new IOException("SQLite JDBC is unavailable. Install the MySQLDriver NeoForge mod "
+                    + "in the server's mods directory and restart.", failure);
+        }
         SqlUserBackend storage;
         try {
-            SqliteNativeLibrary.ensureAvailable(directory.resolve("libraries"));
             // Use AdvancedCore's existing SQL backend and its atomic user transactions.
             storage = SqlUserBackendFactory.sqlite(directory, "VotingPlugin", USER_TABLE_NAME,
                     storageKeys(), SqlBackendLogger.NO_OP);
