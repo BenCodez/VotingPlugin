@@ -124,14 +124,14 @@ public class VoteCacheHandlerVoteIdTest {
 		var totals = new com.bencodez.votingplugin.proxy.VoteTotalsSnapshot(1, 2, 3, 4, 5, 6, 7, 8);
 		String plain = totals.toStorageString();
 		totals.setLocalProxyOrigin(true);
-		var emergency = new OfflineBungeeVote(null, "Alex", "uuid", "Service", 2000L, true,
+		var emergency = new OfflineBungeeVote((UUID) null, "Alex", "uuid", "Service", 2000L, true,
 				totals.toStorageString() + "//vp-occurrence-time:1234");
 		emergency.setCachedBatchSourceRowId(42);
 		var match = VoteCacheHandler.class.getDeclaredMethod("matchesSqlBatchTwin",
 				OfflineBungeeVote.class, OfflineBungeeVote.class, int.class);
 		match.setAccessible(true);
 		for (long time : List.of(1234L, 1235L)) {
-			var sql = new OfflineBungeeVote(null, "Alex", "uuid", "Service", 2000L, true,
+			var sql = new OfflineBungeeVote((UUID) null, "Alex", "uuid", "Service", 2000L, true,
 					plain + "//vp-occurrence-time:" + time);
 			assertEquals(time == 1234L, match.invoke(owner, emergency, sql, 42));
 			assertEquals(false, match.invoke(owner, emergency, sql, 43));
