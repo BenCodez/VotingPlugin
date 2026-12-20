@@ -1,125 +1,255 @@
-"""Run against a fresh, disposable server directory prepared by Maven CI."""
+"""Live integration checks. Run only in a disposable directory with VotingPlugin.jar."""
+import base64
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
+import sys
 import time
-from contextlib import contextmanager
-from pathlib import Path
+import traceback
+import uuid
+from contextlib import ExitStack, contextmanager
+
+from platforms import HOST, ROOT, database, install_backend, install_proxy, write
+
+PLAYER = "SmokeVoter"
+SITES = ("FirstSite", "SecondSite")
+ERROR = re.compile(r"(?:ERROR|SEVERE)\]:?\s*\[VotingPlugin\]|Detected yml error|"
+                   r"Error occurred while (?:enabling|disabling) VotingPlugin", re.I)
 
 
-def checked_line(raw):
-    line = re.sub(r"\x1b\[[0-9;]*m|§.", "", raw).strip()
-    print(line, flush=True)
-    if ("Detected yml error" in line
-            or re.search(r"[ /](?:ERROR|SEVERE)\]:\s*\[VotingPlugin\]", line)
-            or "Error occurred while enabling VotingPlugin" in line
-            or "Error occurred while disabling VotingPlugin" in line):
-        raise RuntimeError(line)
-    return line
+class Console:
+    def __init__(self, process, stream):
+        self.process = process
+        self.stream = stream
+        self.partial = ""
+
+    def send(self, command):
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+
+    def read(self):
+        self.partial += self.stream.readline()
+        if not self.partial.endswith("\n"):
+            return ""
+        line = re.sub(r"\x1b\[[0-9;]*m|§.", "", self.partial).strip()
+        self.partial = ""
+        if ERROR.search(line) or "Disabling VotingPlugin" in line:
+            raise RuntimeError("Plugin failed or disabled")
+        return line
+
+    def expect(self, pattern, query=None, timeout=45):
+        deadline = time.monotonic() + timeout
+        retry = 0
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError(f"Early exit {self.process.returncode}")
+            if query and time.monotonic() >= retry:
+                self.send(query)
+                retry = time.monotonic() + 4
+            line = self.read()
+            if not line:
+                time.sleep(.1)
+                continue
+            match = re.search(pattern, line, re.I)
+            if match:
+                return match
+        raise TimeoutError(pattern)
 
 
 @contextmanager
-def server(boot):
-    log = Path(f"boot-{boot}.log")
-    with log.open("wb") as output, log.open(errors="replace") as console, subprocess.Popen(
-        ["java", "-Xms512M", "-Xmx2G", "-jar", "spigot.jar", "--nojline", "nogui"],
-        stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT, text=True,
-    ) as process:
-        def send(command):
-            print(">", command, flush=True)
-            process.stdin.write(command + "\n")
-            process.stdin.flush()
-
-        def expect(pattern, command=None, timeout=60):
-            deadline = time.monotonic() + timeout
-            retry = 0
-            partial = ""
-            while time.monotonic() < deadline:
-                if process.poll() is not None:
-                    raise RuntimeError(f"Spigot exited early ({process.returncode})")
-                if command and time.monotonic() >= retry:
-                    send(command)
-                    retry = time.monotonic() + 2
-                partial += console.readline()
-                if not partial.endswith("\n"):
-                    time.sleep(0.1)
-                    continue
-                line = checked_line(partial)
-                partial = ""
-                if "Disabling VotingPlugin" in line:
-                    raise RuntimeError(line)
-                if re.search(pattern, line):
-                    return
-            raise TimeoutError(f"Missing console response: {pattern}")
-
+def server(folder, command, ready=r"Done \(", stop="stop", private=False):
+    path = folder / "console.log"
+    print("Starting", folder)
+    with path.open("wb") as output, path.open(errors="replace") as stream, subprocess.Popen(
+        command, cwd=folder, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+        text=True,
+    ) as proc:
+        console = Console(proc, stream)
         try:
-            expect(r"Done \(.*\)! For help", timeout=180)
-            yield send, expect
+            try:
+                console.expect(ready, timeout=210)
+                yield console
+            finally:
+                if proc.poll() is None:
+                    try:
+                        console.send(stop)
+                        proc.wait(timeout=60)
+                    except (BrokenPipeError, subprocess.TimeoutExpired):
+                        proc.kill()
+                        proc.wait()
+                        raise
+            if proc.returncode or any(ERROR.search(line) for line in stream):
+                raise RuntimeError(f"Unclean shutdown {folder}")
+        except BaseException:
+            lines = path.read_text(errors="replace").splitlines()
+            if private:
+                # Enrollment codes must never enter the Actions log.
+                lines = [line for line in lines if re.search(r'ERROR|Exception|SEVERE', line)
+                         and len(line) < 200 and 'code' not in line.lower()]
+            for line in lines[-65:]:
+                print(folder.name, line)
+            raise
+
+
+def configure(data, db=None, proxy=None):
+    config = dict(DataStorage="MYSQL" if db else "SQLITE", OnlineMode=False,
+                  AllowUnjoined=True, CountFakeVotes=True, PointsOnVote=3,
+                  AddTotals=True, AddTotalsOffline=True, DisableUpdateChecking=True,
+                  DebugLevel="EXTRA" if proxy else "NONE",
+                  Format={"Commands": {"Vote": {
+                      "Total": ["CI-total %player% %AllTimeTotal%"],
+                      "Points": "CI-points %Player% %Points%"}}})
+    if db:
+        config["Database"] = db
+    write(data / "Config.yml", config)
+    write(data / "VoteSites.yml", {"VoteSites": {
+        site: dict(Enabled=True, Name=site, ServiceSite=site,
+                   VoteURL=f"https://example.invalid/{site}", VoteDelay=24)
+        for site in SITES}})
+    if proxy:
+        write(data / "BungeeSettings.yml", proxy)
+
+
+def verify(console, votes, player=PLAYER):
+    console.expect(rf"CI-total {player} {votes}$", f"vote total {player}")
+    console.expect(rf"CI-points {player} {votes * 3}$", f"vote points {player}")
+    print(f"Verified {player}: {votes} votes, {votes*3} points")
+
+
+def standalone(kind, storage, version):
+    folder = ROOT / (kind + storage)
+    data, cmd = install_backend(folder, kind, 25566, version)
+    configure(data, database("standalone") if storage == "mysql" else None)
+    with server(folder, cmd) as backend:
+        backend.send(f"adminvote vote {PLAYER} FirstSite")
+        verify(backend, 1)
+        backend.send("adminvote reload")
+        backend.expect("VotingPlugin v.+ reloaded!")
+        backend.send(f"adminvote vote {PLAYER} SecondSite")
+        verify(backend, 2)
+        backend.send("adminvote vote OtherVoter FirstSite")
+        verify(backend, 1, "OtherVoter")
+        verify(backend, 2)
+    with server(folder, cmd) as backend:
+        verify(backend, 2)
+        verify(backend, 1, "OtherVoter")
+
+
+def neo_receipt(data, vote_id):
+    # NeoForge may retain an unsupported reward for later processing.
+    # Verify the actual ID in the durable inbox or completion records.
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        with sqlite3.connect(f"file:{data}/VotingPlugin.db?mode=ro", uri=True) as db:
+            rows = db.execute("SELECT DeferredVotes, CompletedDeferredVotes FROM VotingPlugin_NeoForgeUsers")
+            for pending, done in rows:
+                if vote_id in str(pending) or vote_id in str(done):
+                    print("NeoForge receipt", vote_id, "completed" if vote_id in str(done) else "pending")
+                    return
+        time.sleep(1)
+    raise TimeoutError("No durable NeoForge receipt")
+
+
+def network(suite, method):
+    bungee = suite == "bungee"
+    neo = suite == "neoforge"
+    root = ROOT / method
+    names = ("alpha", "neoforge" if neo else "beta")
+    db = database("vp" + method.lower())
+    folder = root / "proxy"
+    data, cmd = install_proxy(folder, bungee, names)
+    sockets = {name: dict(Host=HOST, Port=1298+i) for i, name in enumerate(names)}
+    if neo:
+        (data / "neo.key").write_bytes(base64.b64encode(os.urandom(32)))
+        sockets["neoforge"]["AuthenticationKeyFile"] = "neo.key"
+    config = dict(Database=db, BungeeMethod=method, ProxyServerName="proxy1",
+                  AllowUnJoined=True, OnlineMode=False, UUIDLookup=False,
+                  Debug=True, SendVotesToAllServers=True, WaitForUserOnline=False,
+                  BungeeManageTotals=not neo, PointsOnVote=3, BlockedServers=[],
+                  WhiteListedServers=list(names), BungeeServer=dict(Host=HOST, Port=1297),
+                  SpigotServers=sockets, Redis=dict(Host=HOST, Port=6379),
+                  HTTP=dict(Host=HOST, Port=1297, PublicEndpoint="https://127.0.0.1:1297/"),
+                  MQTT=dict(ClientID="proxy", BrokerURL="tcp://127.0.0.1:1883"))
+    if neo:
+        config["ProxyBroadcast"] = dict(Enabled=True, Scope=dict(Mode="ALL_EXCEPT", Servers=["neoforge"]))
+    write(data / "bungeeconfig.yml", config)
+    private = method == "HTTP"
+    with ExitStack() as stack:
+        proxy = stack.enter_context(server(folder, cmd, "Listening on", "end" if bungee else "shutdown", private))
+        proxy.expect("Checking status with method: " + method, "votingpluginproxy status")
+        backends = []
+        for i, name in enumerate(names):
+            target = root / name
+            is_mod = name == "neoforge"
+            backend, launch = install_backend(target, "neoforge" if is_mod else "paper", 25566+i, "1.21.8")
+            settings = dict(UseBungeecord=True, BungeeMethod=method, Server=name,
+                            BungeeDebug=True, Redis=dict(Host=HOST, Port=6379),
+                            MQTT=dict(BrokerURL="tcp://127.0.0.1:1883", ClientID=name))
+            if method == "SOCKETS":
+                shutil.copy(data / "secretkey.key", backend)
+                settings.update(BungeeServer=dict(Host=HOST, Port=1297, Name="proxy1"),
+                                SpigotServer=dict(Host=HOST, Port=1298+i))
+                if is_mod:
+                    shutil.copy(data / "neo.key", backend)
+                    settings["SocketAuthenticationKeyFile"] = "neo.key"
+            if private:
+                proxy.send("votingpluginproxy httpcode " + name)
+                code = proxy.expect(r"(\S{60,})$").group(1)
+                settings["HTTP"] = dict(ConnectionCode=code)
+            configure(backend, None if neo else db, settings)
+            proc = stack.enter_context(server(target, launch, private=private))
+            if is_mod:
+                mod_data = backend
+            else:
+                backends.append(proc)
+        if method == "PLUGINMESSAGING":
+            subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
+                            "minecraft-protocol@1.68.0"], cwd=root, check=True)
+            shutil.copy(os.path.join(os.path.dirname(__file__), "clients.cjs"), root)
+            stack.enter_context(server(root, ["node", "clients.cjs"], "Clients ready"))
+            for i, backend in enumerate(backends):
+                backend.expect(f"Carrier{i} joined the game")
+        proxy.send("votingpluginproxy status")
+        proxy.expect("Checking status with method: " + method)
+        for index, site in enumerate(SITES, 1):
+            vote_id = str(uuid.uuid4())
+            proxy.send(f"votingpluginproxy vote {PLAYER} {site} {vote_id}")
+            proxy.expect(f"Vote sent for {PLAYER} on {site}")
+            for backend in backends:
+                backend.expect(f"wire vote received from {PLAYER}/.* on {site}", timeout=90)
+                verify(backend, index)
+            if neo:
+                neo_receipt(mod_data, vote_id)
+
+
+def main(suite):
+    if suite == "standalone":
+        stages = {"Paper SQLite": lambda: standalone("paper", "sqlite", "26.4.1"),
+                  "Paper MySQL": lambda: standalone("paper", "mysql", "26.4.1"),
+                  "Folia SQLite": lambda: standalone("folia", "sqlite", "1.21.11")}
+    else:
+        methods = {"velocity": ["REDIS", "MYSQL", "MQTT", "SOCKETS", "HTTP", "PLUGINMESSAGING"],
+                   "bungee": ["REDIS"], "neoforge": ["SOCKETS"]}[suite]
+        stages = {m: lambda m=m: network(suite, m) for m in methods}
+    failed = []
+    for name, run in stages.items():
+        print(f"::group::{suite} {name}")
+        try:
+            run()
+        except Exception:
+            traceback.print_exc()
+            failed.append(name)
         finally:
-            if process.poll() is None:
-                try:
-                    send("stop")
-                    process.wait(timeout=90)
-                except (BrokenPipeError, subprocess.TimeoutExpired):
-                    process.kill()
-                    process.wait()
-                    raise
-        # A normal stop disables the plugin. Still check for late errors,
-        # including shutdown failures that leave the JVM exit code at zero.
-        for raw in console:
-            checked_line(raw)
-        if process.returncode:
-            raise RuntimeError(f"Spigot shutdown failed ({process.returncode})")
-
-
-def verify(expect, votes):
-    expect(rf"CI-total SmokeVoter {votes}$", "vote total SmokeVoter")
-    expect(rf"CI-points SmokeVoter {votes * 3}$", "vote points SmokeVoter")
-
-
-def main():
-    if os.environ.get("MINECRAFT_EULA_ACCEPTED") != "true":
-        raise SystemExit("Minecraft EULA acceptance required for this server")
-    Path("eula.txt").write_text("eula=true\n")
-    Path("server.properties").write_text(
-        "server-ip=127.0.0.1\nonline-mode=false\nview-distance=3\n"
-        "simulation-distance=3\ngenerate-structures=false\n"
-    )
-    plugin = Path("plugins/VotingPlugin")
-    plugin.mkdir()
-    (plugin / "Config.yml").write_text("""\
-DataStorage: SQLITE
-OnlineMode: false
-AllowUnjoined: true
-CountFakeVotes: true
-PointsOnVote: 3
-DisableUpdateChecking: true
-Format:
-  Commands:
-    Vote:
-      Total:
-      - 'CI-total %player% %AllTimeTotal%'
-      Points: 'CI-points %Player% %Points%'
-""")
-    (plugin / "VoteSites.yml").write_text("VoteSites:\n" + "".join(
-        f"  {site}:\n    Enabled: true\n    Name: {site}\n    ServiceSite: {site}\n"
-        f"    VoteURL: https://example.invalid/{site}\n    VoteDelay: 24\n"
-        for site in ("FirstSite", "SecondSite")
-    ))
-
-    with server(1) as (send, expect):
-        # Submit each vote once. Only read-only queries may be retried.
-        send("adminvote vote SmokeVoter FirstSite")
-        verify(expect, 1)
-        send("adminvote reload")
-        expect(r"VotingPlugin v.+ reloaded!")
-        send("adminvote vote SmokeVoter SecondSite")
-        verify(expect, 2)
-
-    with server(2) as (_, expect):
-        verify(expect, 2)
-    print("Spigot votes, points, reload and restart passed")
+            print("::endgroup::")
+        result = "FAIL" if name in failed else "PASS"
+        print(name, result)
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            print(f"- {suite} / {name} — **{result}**", file=summary)
+    if failed:
+        raise SystemExit(f"Failed stages: {failed}")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1])
