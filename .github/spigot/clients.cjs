@@ -22,8 +22,14 @@ const clients = ['alpha', 'beta'].map((name, i) => {
   })
   return client
 })
-process.stdin.once('data', () => {
+const input = require('node:readline').createInterface({ input: process.stdin })
+input.on('line', command => {
+  if (command === 'switch') {
+    clients[0].chat('/server beta')
+    return
+  }
+  if (command !== 'stop') throw new Error('Unexpected command')
   stopping = true
   clients.forEach(c => c.end())
-  process.stdin.pause()
+  input.close()
 })

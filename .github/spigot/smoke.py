@@ -10,10 +10,11 @@ import time
 import traceback
 import uuid
 
-import yaml
 from contextlib import ExitStack, closing, contextmanager
 
-from platforms import HOST, ROOT, database, install_backend, install_proxy, write
+import yaml
+
+from platforms import HOST, ROOT, database, download, install_backend, install_proxy, write
 
 PLAYER = "SmokeVoter"
 SITES = ("FirstSite", "SecondSite")
@@ -111,10 +112,13 @@ def configure(data, db=None, proxy=None):
     if db:
         config["Database"] = db
     write(data / "Config.yml", config)
-    write(data / "VoteSites.yml", {"VoteSites": {
-        site: dict(Enabled=True, Name=site, ServiceSite=site,
-                   VoteURL=f"https://example.invalid/{site}", VoteDelay=24)
-        for site in SITES}})
+    sites = {site: dict(Enabled=True, Name=site, ServiceSite=site,
+                        VoteURL=f"https://example.invalid/{site}", VoteDelay=24)
+             for site in SITES}
+    if proxy and proxy["Server"] == "neoforge":
+        for site in sites.values():
+            site.update(ForceOffline=True, Rewards={"Commands": ["say CI-Reward-%player%-%ServiceSite%"]})
+    write(data / "VoteSites.yml", {"VoteSites": sites})
     if proxy:
         write(data / "BungeeSettings.yml", proxy)
 
@@ -127,10 +131,28 @@ def verify(console, votes, player=PLAYER, points=None):
     print(f"Verified {player}: {votes} votes, {points} points")
 
 
+def legacy_config(data):
+    # Load the actual 7.1.1 defaults with only the CI identity and output overrides.
+    sample = download(
+        "https://raw.githubusercontent.com/BenCodez/VotingPlugin/"
+        "39f4717f363beb1d338b353a060630eba6b60cbb/VotingPlugin/src/main/resources/Config.yml",
+        ROOT / "config-7.1.1.yml",
+        "306949f33cfa7d870f24037d40ca700fe5fe6544b672a5e74d1f6651ffcea65f")
+    previous = yaml.safe_load(sample.read_text())
+    path = data / "Config.yml"
+    current = yaml.safe_load(path.read_text())
+    for key in ("OnlineMode", "AllowUnjoined", "DisableUpdateChecking", "PointsOnVote"):
+        previous[key] = current[key]
+    previous["Format"]["Commands"]["Vote"].update(current["Format"]["Commands"]["Vote"])
+    write(path, previous)
+
+
 def standalone(kind, storage, version):
     folder = ROOT / (kind + storage)
     data, cmd = install_backend(folder, kind, 25566, version)
     configure(data, database("standalone") if storage == "mysql" else None)
+    if kind == "paper" and storage == "sqlite":
+        legacy_config(data)
     with server(folder, cmd) as backend:
         backend.send(f"adminvote vote {PLAYER} FirstSite")
         verify(backend, 1)
@@ -230,13 +252,14 @@ def network(suite, method):
             subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
                             "minecraft-protocol@1.68.0"], cwd=root, check=True)
             shutil.copy(os.path.join(os.path.dirname(__file__), "clients.cjs"), root)
-            stack.enter_context(server(root, ["node", "clients.cjs"], "Clients ready"))
+            clients = stack.enter_context(server(root, ["node", "clients.cjs"], "Clients ready"))
             for i, backend in enumerate(backends):
                 backend.expect(f"Carrier{i} joined the game")
         proxy.send("votingpluginproxy status")
         proxy.expect("Checking status with method: " + method)
         proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
         proxy.expect("Usage: vote <player> <site>")
+        completed = []
         for index, site in enumerate(SITES, 1):
             vote_id = str(uuid.uuid4())
             proxy.send(f"votingpluginproxy vote {PLAYER} {site} {vote_id}")
@@ -245,7 +268,27 @@ def network(suite, method):
                 backend.expect(f"wire vote received from {PLAYER}/.* on {site}", timeout=90)
                 verify(backend, index)
             if neo:
+                proc.expect(f"CI-Reward-{PLAYER}-{site}")
                 neo_receipt(mod_data, vote_id, index)
+                completed.append(vote_id)
+        if method == "PLUGINMESSAGING":
+            # Send a vote to an online player, then confirm the same account
+            # and balance from the destination after a real proxy transfer.
+            proxy.send(f"votingpluginproxy vote Carrier0 FirstSite {uuid.uuid4()}")
+            proxy.expect("Vote sent for Carrier0 on FirstSite")
+            for backend in backends:
+                backend.expect("wire vote received from Carrier0/.* on FirstSite", timeout=90)
+                verify(backend, 1, "Carrier0")
+            clients.send("switch")
+            backends[1].expect("Carrier0 joined the game")
+            verify(backends[1], 1, "Carrier0")
+    if neo:
+        # Check on-disk state after the proxy and mod have both stopped.
+        neo_receipt(mod_data, completed[-1], 2)
+        log = (root / "neoforge/console.log").read_text(errors="replace")
+        for site in SITES:
+            if log.count(f"CI-Reward-{PLAYER}-{site}") != 1:
+                raise AssertionError(f"Expected one NeoForge reward for {site}")
 
 
 def main(suite):
