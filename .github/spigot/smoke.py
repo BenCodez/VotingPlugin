@@ -207,8 +207,11 @@ def neo_receipt(data, vote_id, expected):
 
 
 def check_recovery(pending):
+    # An in-flight file can be renamed to a sequenced file during recovery.
+    # Track each prior delivery ID across both names in its backend directory.
     deadline = time.monotonic() + 60
-    while any(path.exists() for path in pending):
+    ids = {(path.parent, str(uuid.UUID(path.stem[-36:]))) for path in pending}
+    while any(any(directory.glob(f"*{delivery_id}.json")) for directory, delivery_id in ids):
         if time.monotonic() >= deadline:
             raise TimeoutError("HTTP deliveries from the previous boot remain unacknowledged")
         time.sleep(.25)
@@ -342,6 +345,7 @@ def main(suite):
         stages = {m: lambda m=m: network(suite, m) for m in methods}
     failed = []
     for name, run in stages.items():
+        started = time.monotonic()
         print(f"::group::{suite} {name}")
         try:
             run()
@@ -353,7 +357,8 @@ def main(suite):
         result = "FAIL" if name in failed else "PASS"
         print(name, result)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-            print(f"- {suite} / {name} — **{result}**", file=summary)
+            elapsed = round(time.monotonic() - started)
+            print(f"- {suite} / {name} — **{result}** ({elapsed}s)", file=summary)
     if failed:
         raise SystemExit(f"Failed stages: {failed}")
 
