@@ -1,8 +1,10 @@
 """Live integration checks. Run only in a disposable directory with VotingPlugin.jar."""
 import base64
+import errno
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -218,6 +220,35 @@ def check_recovery(pending):
     print("HTTP deliveries cleared after restart:", len(pending))
 
 
+def wait_for_sockets(ports, *, listening):
+    # A clean JVM exit can leave TCP connections in TIME_WAIT. A backend can
+    # also print Done before its separate transport listener has started.
+    deadline = time.monotonic() + 100
+    while True:
+        if listening:
+            # Inspect the runner's local listeners without sending an invalid
+            # connection to any of the three application protocol endpoints.
+            rows = subprocess.check_output(["ss", "-Hlnt"], text=True).splitlines()
+            active = {int(row.split()[3].rsplit(":", 1)[1]) for row in rows}
+            pending = ports - active
+        else:
+            pending = set()
+            for port in ports:
+                with socket.socket() as probe:
+                    try:
+                        probe.bind((HOST, port))
+                    except OSError as exc:
+                        if exc.errno != errno.EADDRINUSE:
+                            raise
+                        pending.add(port)
+        if not pending:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Transport ports {pending} did not become "
+                               + ("ready" if listening else "available"))
+        time.sleep(1)
+
+
 def network(suite, method):
     bungee = suite == "bungee"
     neo = suite == "neoforge"
@@ -227,6 +258,7 @@ def network(suite, method):
     folder = root / "proxy"
     data, cmd = install_proxy(folder, bungee, names)
     sockets = {name: dict(Host=HOST, Port=1298+i) for i, name in enumerate(names)}
+    ports = {1297, *(entry["Port"] for entry in sockets.values())}
     if neo:
         (data / "neo.key").write_bytes(base64.b64encode(os.urandom(32)))
         sockets["neoforge"]["AuthenticationKeyFile"] = "neo.key"
@@ -252,6 +284,8 @@ def network(suite, method):
     # Stop clients, both servers and the proxy between votes. Reuse all files,
     # including enrolled HTTP identities, and the same database for both boots.
     for index, site in enumerate(SITES, 1):
+        if method == "SOCKETS":
+            wait_for_sockets(ports, listening=False)
         with ExitStack() as stack:
             pending = list((data / "http/outgoing-v1").glob("*/*.json")) if private and index == 2 else []
             proxy = stack.enter_context(server(folder, cmd, "Listening on",
@@ -291,6 +325,8 @@ def network(suite, method):
                 clients = stack.enter_context(server(root, ["node", "clients.cjs"], "Clients ready"))
                 for i, backend in enumerate(backends):
                     backend.expect(f"Carrier{i} joined the game")
+            if method == "SOCKETS":
+                wait_for_sockets(ports, listening=True)
             proxy.send("votingpluginproxy status")
             proxy.expect("Checking status with method: " + method)
             proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
