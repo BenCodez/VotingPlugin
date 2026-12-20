@@ -22,8 +22,12 @@ ERROR = re.compile(r"(?:ERROR|SEVERE)\]:?\s*\[VotingPlugin\]|Detected yml error|
                    r"Scheduled NeoForge reward replay failed|Error occurred while (?:enabling|disabling) VotingPlugin", re.I)
 
 
+HTTP_RECOVERY = "Retaining HTTP transport until persisted deliveries are acknowledged"
+
+
 class Console:
-    def __init__(self, process, stream):
+    def __init__(self, process, stream, recovering=False):
+        self.recovering = recovering
         self.process = process
         self.stream = stream
         self.partial = ""
@@ -38,6 +42,10 @@ class Console:
             return ""
         line = re.sub(r"\x1b\[[0-9;]*m|§.", "", self.partial).strip()
         self.partial = ""
+        # The proxy emits this one startup notice at SEVERE on a durable restart.
+        if self.recovering and line.endswith(HTTP_RECOVERY):
+            print(HTTP_RECOVERY)
+            return line
         if ERROR.search(line) or "Disabling VotingPlugin" in line:
             raise RuntimeError("Plugin failed or disabled")
         return line
@@ -62,7 +70,7 @@ class Console:
 
 
 @contextmanager
-def server(folder, command, ready=r"Done \(", stop="stop", private=False):
+def server(folder, command, ready=r"Done \(", stop="stop", private=False, recovering=False):
     path = folder / "console.log"
     if path.exists():
         path.rename(folder / "first-boot.log")
@@ -71,10 +79,11 @@ def server(folder, command, ready=r"Done \(", stop="stop", private=False):
         command, cwd=folder, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
         text=True,
     ) as proc:
-        console = Console(proc, stream)
+        console = Console(proc, stream, recovering)
         try:
             try:
                 console.expect(ready, timeout=210)
+                console.recovering = False
                 yield console
             finally:
                 if proc.poll() is None:
@@ -197,6 +206,15 @@ def neo_receipt(data, vote_id, expected):
     raise TimeoutError(f"NeoForge receipt {vote_id}: {state}")
 
 
+def check_recovery(pending):
+    deadline = time.monotonic() + 60
+    while any(path.exists() for path in pending):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("HTTP deliveries from the previous boot remain unacknowledged")
+        time.sleep(.25)
+    print("HTTP deliveries cleared after restart:", len(pending))
+
+
 def network(suite, method):
     bungee = suite == "bungee"
     neo = suite == "neoforge"
@@ -232,7 +250,10 @@ def network(suite, method):
     # including enrolled HTTP identities, and the same database for both boots.
     for index, site in enumerate(SITES, 1):
         with ExitStack() as stack:
-            proxy = stack.enter_context(server(folder, cmd, "Listening on", "end" if bungee else "shutdown", private))
+            pending = list((data / "http/outgoing-v1").glob("*/*.json")) if private and index == 2 else []
+            proxy = stack.enter_context(server(folder, cmd, "Listening on",
+                                               "end" if bungee else "shutdown",
+                                               private, recovering=bool(pending)))
             proxy.expect("Checking status with method: " + method, "votingpluginproxy status")
             backends = []
             for i, name in enumerate(names):
@@ -272,6 +293,8 @@ def network(suite, method):
             proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
             proxy.expect("Usage: vote <player> <site>")
             if index == 2:
+                if pending:
+                    check_recovery(pending)
                 for backend in backends:
                     verify(backend, 1)
                 if neo:
