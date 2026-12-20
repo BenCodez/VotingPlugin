@@ -36,6 +36,9 @@ jobs:
           echo "Verified numbered snapshot artifact: $artifact"
 
   spigot:
+    # Maintainer approved disposable CI servers in this repository only.
+    # Forks need their own explicit opt-in before running this job.
+    if: github.repository == 'BenCodez/VotingPlugin'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -69,6 +72,8 @@ jobs:
           test -s spigot-26.4.1.jar
       - name: Check votes, points, reload and persistence
         timeout-minutes: 12
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
         run: |
           set -euo pipefail
           server="$RUNNER_TEMP/spigot"

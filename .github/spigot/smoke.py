@@ -1,9 +1,21 @@
 """Run against a fresh, disposable server directory prepared by Maven CI."""
+import os
 import re
 import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+
+def checked_line(raw):
+    line = re.sub(r"\x1b\[[0-9;]*m|§.", "", raw).strip()
+    print(line, flush=True)
+    if ("Detected yml error" in line
+            or re.search(r"[ /](?:ERROR|SEVERE)\]:\s*\[VotingPlugin\]", line)
+            or "Error occurred while enabling VotingPlugin" in line
+            or "Error occurred while disabling VotingPlugin" in line):
+        raise RuntimeError(line)
+    return line
 
 
 @contextmanager
@@ -32,12 +44,9 @@ def server(boot):
                 if not partial.endswith("\n"):
                     time.sleep(0.1)
                     continue
-                line = re.sub(r"\x1b\[[0-9;]*m|§.", "", partial).strip()
+                line = checked_line(partial)
                 partial = ""
-                print(line, flush=True)
-                if ("Detected yml error" in line or "Disabling VotingPlugin" in line
-                        or "/ERROR]: [VotingPlugin]" in line
-                        or "Error occurred while enabling VotingPlugin" in line):
+                if "Disabling VotingPlugin" in line:
                     raise RuntimeError(line)
                 if re.search(pattern, line):
                     return
@@ -55,6 +64,10 @@ def server(boot):
                     process.kill()
                     process.wait()
                     raise
+        # A normal stop disables the plugin. Still check for late errors,
+        # including shutdown failures that leave the JVM exit code at zero.
+        for raw in console:
+            checked_line(raw)
         if process.returncode:
             raise RuntimeError(f"Spigot shutdown failed ({process.returncode})")
 
@@ -65,6 +78,8 @@ def verify(expect, votes):
 
 
 def main():
+    if os.environ.get("MINECRAFT_EULA_ACCEPTED") != "true":
+        raise SystemExit("Minecraft EULA acceptance required for this server")
     Path("eula.txt").write_text("eula=true\n")
     Path("server.properties").write_text(
         "server-ip=127.0.0.1\nonline-mode=false\nview-distance=3\n"
