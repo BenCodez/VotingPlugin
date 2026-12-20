@@ -19,7 +19,7 @@ from platforms import HOST, ROOT, database, download, install_backend, install_p
 PLAYER = "SmokeVoter"
 SITES = ("FirstSite", "SecondSite")
 ERROR = re.compile(r"(?:ERROR|SEVERE)\]:?\s*\[VotingPlugin\]|Detected yml error|"
-                   r"Error occurred while (?:enabling|disabling) VotingPlugin", re.I)
+                   r"Scheduled NeoForge reward replay failed|Error occurred while (?:enabling|disabling) VotingPlugin", re.I)
 
 
 class Console:
@@ -64,6 +64,8 @@ class Console:
 @contextmanager
 def server(folder, command, ready=r"Done \(", stop="stop", private=False):
     path = folder / "console.log"
+    if path.exists():
+        path.rename(folder / "first-boot.log")
     print("Starting", folder)
     with path.open("wb") as output, path.open(errors="replace") as stream, subprocess.Popen(
         command, cwd=folder, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
@@ -219,48 +221,62 @@ def network(suite, method):
         config["ProxyBroadcast"] = dict(Enabled=True, Scope=dict(Mode="ALL_EXCEPT", Servers=["neoforge"]))
     write(data / "bungeeconfig.yml", config)
     private = method == "HTTP"
-    with ExitStack() as stack:
-        proxy = stack.enter_context(server(folder, cmd, "Listening on", "end" if bungee else "shutdown", private))
-        proxy.expect("Checking status with method: " + method, "votingpluginproxy status")
-        backends = []
-        for i, name in enumerate(names):
-            target = root / name
-            is_mod = name == "neoforge"
-            backend, launch = install_backend(target, "neoforge" if is_mod else "paper", 25566+i, "1.21.8")
-            settings = dict(UseBungeecord=True, BungeeMethod=method, Server=name,
-                            BungeeDebug=True, Redis=dict(Host=HOST, Port=6379),
-                            MQTT=dict(BrokerURL="tcp://127.0.0.1:1883", ClientID=name))
-            if method == "SOCKETS":
-                shutil.copy(data / "secretkey.key", backend)
-                settings.update(BungeeServer=dict(Host=HOST, Port=1297, Name="proxy1"),
-                                SpigotServer=dict(Host=HOST, Port=1298+i))
+    launches = {}
+    completed = []
+    if method == "PLUGINMESSAGING":
+        subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
+                        "minecraft-protocol@1.68.0"], cwd=root, check=True)
+        shutil.copy(os.path.join(os.path.dirname(__file__), "clients.cjs"), root)
+
+    # Stop clients, both servers and the proxy between votes. Reuse all files,
+    # including enrolled HTTP identities, and the same database for both boots.
+    for index, site in enumerate(SITES, 1):
+        with ExitStack() as stack:
+            proxy = stack.enter_context(server(folder, cmd, "Listening on", "end" if bungee else "shutdown", private))
+            proxy.expect("Checking status with method: " + method, "votingpluginproxy status")
+            backends = []
+            for i, name in enumerate(names):
+                target = root / name
+                is_mod = name == "neoforge"
+                if index == 1:
+                    backend, launch = install_backend(target, "neoforge" if is_mod else "paper", 25566+i, "1.21.8")
+                    settings = dict(UseBungeecord=True, BungeeMethod=method, Server=name,
+                                    BungeeDebug=True, Redis=dict(Host=HOST, Port=6379),
+                                    MQTT=dict(BrokerURL="tcp://127.0.0.1:1883", ClientID=name))
+                    if method == "SOCKETS":
+                        shutil.copy(data / "secretkey.key", backend)
+                        settings.update(BungeeServer=dict(Host=HOST, Port=1297, Name="proxy1"),
+                                        SpigotServer=dict(Host=HOST, Port=1298+i))
+                        if is_mod:
+                            shutil.copy(data / "neo.key", backend)
+                            settings["SocketAuthenticationKeyFile"] = "neo.key"
+                    if private:
+                        proxy.send("votingpluginproxy httpcode " + name)
+                        code = proxy.expect(r"(\S{60,})$").group(1)
+                        settings["HTTP"] = dict(ConnectionCode=code)
+                    configure(backend, None if neo else db, settings)
+                    launches[name] = backend, launch
+                backend, launch = launches[name]
+                ready = "VotingPlugin NeoForge started.*proxy delivery active" if is_mod else r"Done \("
+                proc = stack.enter_context(server(target, launch, ready, private=private))
                 if is_mod:
-                    shutil.copy(data / "neo.key", backend)
-                    settings["SocketAuthenticationKeyFile"] = "neo.key"
-            if private:
-                proxy.send("votingpluginproxy httpcode " + name)
-                code = proxy.expect(r"(\S{60,})$").group(1)
-                settings["HTTP"] = dict(ConnectionCode=code)
-            configure(backend, None if neo else db, settings)
-            ready = "VotingPlugin NeoForge started.*proxy delivery active" if is_mod else r"Done \("
-            proc = stack.enter_context(server(target, launch, ready, private=private))
-            if is_mod:
-                mod_data = backend
-            else:
-                backends.append(proc)
-        if method == "PLUGINMESSAGING":
-            subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
-                            "minecraft-protocol@1.68.0"], cwd=root, check=True)
-            shutil.copy(os.path.join(os.path.dirname(__file__), "clients.cjs"), root)
-            clients = stack.enter_context(server(root, ["node", "clients.cjs"], "Clients ready"))
-            for i, backend in enumerate(backends):
-                backend.expect(f"Carrier{i} joined the game")
-        proxy.send("votingpluginproxy status")
-        proxy.expect("Checking status with method: " + method)
-        proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
-        proxy.expect("Usage: vote <player> <site>")
-        completed = []
-        for index, site in enumerate(SITES, 1):
+                    mod_data = backend
+                else:
+                    backends.append(proc)
+            if method == "PLUGINMESSAGING":
+                clients = stack.enter_context(server(root, ["node", "clients.cjs"], "Clients ready"))
+                for i, backend in enumerate(backends):
+                    backend.expect(f"Carrier{i} joined the game")
+            proxy.send("votingpluginproxy status")
+            proxy.expect("Checking status with method: " + method)
+            proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
+            proxy.expect("Usage: vote <player> <site>")
+            if index == 2:
+                for backend in backends:
+                    verify(backend, 1)
+                if neo:
+                    neo_receipt(mod_data, completed[0], 1)
+                print("Restart preserved first vote", method)
             vote_id = str(uuid.uuid4())
             proxy.send(f"votingpluginproxy vote {PLAYER} {site} {vote_id}")
             proxy.expect(f"Vote sent for {PLAYER} on {site}")
@@ -271,21 +287,22 @@ def network(suite, method):
                 proc.expect(f"CI-Reward-{PLAYER}-{site}")
                 neo_receipt(mod_data, vote_id, index)
                 completed.append(vote_id)
-        if method == "PLUGINMESSAGING":
-            # Send a vote to an online player, then confirm the same account
-            # and balance from the destination after a real proxy transfer.
-            proxy.send(f"votingpluginproxy vote Carrier0 FirstSite {uuid.uuid4()}")
-            proxy.expect("Vote sent for Carrier0 on FirstSite")
-            for backend in backends:
-                backend.expect("wire vote received from Carrier0/.* on FirstSite", timeout=90)
-                verify(backend, 1, "Carrier0")
-            clients.send("switch")
-            backends[1].expect("Carrier0 joined the game")
-            verify(backends[1], 1, "Carrier0")
+            if index == 2 and method == "PLUGINMESSAGING":
+                # Send a vote to an online player, then confirm the same account
+                # and balance from the destination after a real proxy transfer.
+                proxy.send(f"votingpluginproxy vote Carrier0 FirstSite {uuid.uuid4()}")
+                proxy.expect("Vote sent for Carrier0 on FirstSite")
+                for backend in backends:
+                    backend.expect("wire vote received from Carrier0/.* on FirstSite", timeout=90)
+                    verify(backend, 1, "Carrier0")
+                clients.send("switch")
+                backends[1].expect("Carrier0 joined the game")
+                verify(backends[1], 1, "Carrier0")
     if neo:
         # Check on-disk state after the proxy and mod have both stopped.
         neo_receipt(mod_data, completed[-1], 2)
-        log = (root / "neoforge/console.log").read_text(errors="replace")
+        log = "\n".join((root / "neoforge" / file).read_text(errors="replace")
+                        for file in ("first-boot.log", "console.log"))
         for site in SITES:
             if log.count(f"CI-Reward-{PLAYER}-{site}") != 1:
                 raise AssertionError(f"Expected one NeoForge reward for {site}")
