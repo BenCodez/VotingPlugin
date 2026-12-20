@@ -48,15 +48,15 @@ jobs:
           distribution: 'temurin'
       - name: Package VotingPlugin for Spigot
         run: mvn -B -ntp -f VotingPlugin/pom.xml -DskipTests package
-      - name: Build Spigot 1.21.4
+      - name: Build Spigot 1.21.8
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
           mkdir buildtools
           cd buildtools
           curl -fsSL --retry 3 -o BuildTools.jar https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar
-          java -jar BuildTools.jar --rev 1.21.4
-          test -s spigot-1.21.4.jar
+          java -jar BuildTools.jar --rev 1.21.8
+          test -s spigot-1.21.8.jar
       - name: Check votes, points, reload and persistence
         timeout-minutes: 12
         run: |
@@ -64,7 +64,7 @@ jobs:
           server="$RUNNER_TEMP/spigot"
           mkdir -p "$server/plugins"
           cp VotingPlugin/target/VotingPlugin.jar "$server/plugins/"
-          cp "$RUNNER_TEMP/buildtools/spigot-1.21.4.jar" "$server/spigot.jar"
+          cp "$RUNNER_TEMP/buildtools/spigot-1.21.8.jar" "$server/spigot.jar"
           cd "$server"
           trap 'tail -n 100 boot-*.log' ERR
           python3 "$GITHUB_WORKSPACE/.github/spigot/smoke.py"

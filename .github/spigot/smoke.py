@@ -35,7 +35,9 @@ def server(boot):
                 line = re.sub(r"\x1b\[[0-9;]*m|§.", "", partial).strip()
                 partial = ""
                 print(line, flush=True)
-                if "Detected yml error" in line or "Disabling VotingPlugin" in line:
+                if ("Detected yml error" in line or "Disabling VotingPlugin" in line
+                        or "/ERROR]: [VotingPlugin]" in line
+                        or "Error occurred while enabling VotingPlugin" in line):
                     raise RuntimeError(line)
                 if re.search(pattern, line):
                     return
@@ -66,7 +68,7 @@ def main():
     Path("eula.txt").write_text("eula=true\n")
     Path("server.properties").write_text(
         "server-ip=127.0.0.1\nonline-mode=false\nview-distance=3\n"
-        "simulation-distance=3\nlevel-type=minecraft:flat\ngenerate-structures=false\n"
+        "simulation-distance=3\ngenerate-structures=false\n"
     )
     plugin = Path("plugins/VotingPlugin")
     plugin.mkdir()
