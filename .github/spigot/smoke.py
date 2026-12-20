@@ -9,7 +9,9 @@ import sys
 import time
 import traceback
 import uuid
-from contextlib import ExitStack, contextmanager
+
+import yaml
+from contextlib import ExitStack, closing, contextmanager
 
 from platforms import HOST, ROOT, database, install_backend, install_proxy, write
 
@@ -101,6 +103,11 @@ def configure(data, db=None, proxy=None):
                   Format={"Commands": {"Vote": {
                       "Total": ["CI-total %player% %AllTimeTotal%"],
                       "Points": "CI-points %Player% %Points%"}}})
+    if proxy and proxy["Server"] == "neoforge":
+        # Keep the fixture inside NeoForge's supported replay subset.
+        config.update(CloseInventoryOnVote=False, UseVoteStreaks=False,
+                      VoteBroadcast={"Type": "NONE"})
+        write(data / "SpecialRewards.yml", {"VoteParty": {"Enabled": False}})
     if db:
         config["Database"] = db
     write(data / "Config.yml", config)
@@ -112,10 +119,12 @@ def configure(data, db=None, proxy=None):
         write(data / "BungeeSettings.yml", proxy)
 
 
-def verify(console, votes, player=PLAYER):
+def verify(console, votes, player=PLAYER, points=None):
+    if points is None:
+        points = votes * 3
     console.expect(rf"CI-total {player} {votes}$", f"vote total {player}")
-    console.expect(rf"CI-points {player} {votes * 3}$", f"vote points {player}")
-    print(f"Verified {player}: {votes} votes, {votes*3} points")
+    console.expect(rf"CI-points {player} {points}$", f"vote points {player}")
+    print(f"Verified {player}: {votes} votes, {points} points")
 
 
 def standalone(kind, storage, version):
@@ -125,31 +134,43 @@ def standalone(kind, storage, version):
     with server(folder, cmd) as backend:
         backend.send(f"adminvote vote {PLAYER} FirstSite")
         verify(backend, 1)
+        # Change the actual configuration on disk before reloading.
+        path = data / "Config.yml"
+        config = yaml.safe_load(path.read_text())
+        config.update(PointsOnVote=5, LimitVotePoints=7)
+        write(path, config)
         backend.send("adminvote reload")
         backend.expect("VotingPlugin v.+ reloaded!")
         backend.send(f"adminvote vote {PLAYER} SecondSite")
-        verify(backend, 2)
+        verify(backend, 2, points=7)
         backend.send("adminvote vote OtherVoter FirstSite")
-        verify(backend, 1, "OtherVoter")
-        verify(backend, 2)
+        verify(backend, 1, "OtherVoter", 5)
+        verify(backend, 2, points=7)
+        for action, amount, balance in [("SetPoints", 2, 2), ("AddPoints", 4, 6),
+                                        ("RemovePoints", 2, 4)]:
+            backend.send(f"adminvote user OtherVoter {action} {amount}")
+            verify(backend, 1, "OtherVoter", balance)
     with server(folder, cmd) as backend:
-        verify(backend, 2)
-        verify(backend, 1, "OtherVoter")
+        verify(backend, 2, points=7)
+        verify(backend, 1, "OtherVoter", 4)
 
 
-def neo_receipt(data, vote_id):
-    # NeoForge may retain an unsupported reward for later processing.
-    # Verify the actual ID in the durable inbox or completion records.
-    deadline = time.monotonic() + 45
+def neo_receipt(data, vote_id, expected):
+    deadline = time.monotonic() + 60
+    query = ("SELECT DeferredVotes, CompletedDeferredVotes, AllTimeTotal, Points "
+             "FROM VotingPlugin_NeoForgeUsers WHERE PlayerName = ?")
+    state = "absent"
     while time.monotonic() < deadline:
-        with sqlite3.connect(f"file:{data}/VotingPlugin.db?mode=ro", uri=True) as db:
-            rows = db.execute("SELECT DeferredVotes, CompletedDeferredVotes FROM VotingPlugin_NeoForgeUsers")
-            for pending, done in rows:
-                if vote_id in str(pending) or vote_id in str(done):
-                    print("NeoForge receipt", vote_id, "completed" if vote_id in str(done) else "pending")
+        with closing(sqlite3.connect(f"file:{data}/VotingPlugin.db?mode=ro", uri=True)) as db:
+            for pending, done, votes, points in db.execute(query, (PLAYER,)):
+                if vote_id in str(done) and vote_id not in str(pending):
+                    if (int(votes), int(points)) != (expected, expected * 3):
+                        raise AssertionError(f"NeoForge totals {votes}, points {points}")
+                    print("NeoForge completed", vote_id, votes, points)
                     return
+                state = "pending" if vote_id in str(pending) else "no matching ID"
         time.sleep(1)
-    raise TimeoutError("No durable NeoForge receipt")
+    raise TimeoutError(f"NeoForge receipt {vote_id}: {state}")
 
 
 def network(suite, method):
@@ -199,7 +220,8 @@ def network(suite, method):
                 code = proxy.expect(r"(\S{60,})$").group(1)
                 settings["HTTP"] = dict(ConnectionCode=code)
             configure(backend, None if neo else db, settings)
-            proc = stack.enter_context(server(target, launch, private=private))
+            ready = "VotingPlugin NeoForge started.*proxy delivery active" if is_mod else r"Done \("
+            proc = stack.enter_context(server(target, launch, ready, private=private))
             if is_mod:
                 mod_data = backend
             else:
@@ -213,6 +235,8 @@ def network(suite, method):
                 backend.expect(f"Carrier{i} joined the game")
         proxy.send("votingpluginproxy status")
         proxy.expect("Checking status with method: " + method)
+        proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
+        proxy.expect("Usage: vote <player> <site>")
         for index, site in enumerate(SITES, 1):
             vote_id = str(uuid.uuid4())
             proxy.send(f"votingpluginproxy vote {PLAYER} {site} {vote_id}")
@@ -221,7 +245,7 @@ def network(suite, method):
                 backend.expect(f"wire vote received from {PLAYER}/.* on {site}", timeout=90)
                 verify(backend, index)
             if neo:
-                neo_receipt(mod_data, vote_id)
+                neo_receipt(mod_data, vote_id, index)
 
 
 def main(suite):

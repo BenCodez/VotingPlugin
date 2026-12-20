@@ -68,11 +68,15 @@ def install_backend(folder, kind, port, version):
         "generate-structures=false\nspawn-protection=0\n")
     if neo:
         url = f"https://maven.neoforged.net/releases/net/neoforged/neoforge/{NEO}"
-        jar = download(f"{url}/neoforge-{NEO}-installer.jar", ROOT / "installer.jar")
+        jar = download(f"{url}/neoforge-{NEO}-installer.jar", ROOT / "installer.jar",
+                       "8c88092ff8761e60331e09cc45fd1e0b78a2f281132e07f8a81ad21d1bf81a0b")
         subprocess.run([JAVA21, "-jar", jar, "--installServer"], cwd=folder,
                        check=True, timeout=600)
         (folder / "mods").mkdir(exist_ok=True)
         shutil.copy(PLUGIN, folder / "mods")
+        download("https://github.com/BenCodez/MySQLDriver/releases/download/"
+                 "v1.1/NeoForge-MySQLDriver-1.1.jar", folder / "mods/NeoForge-MySQLDriver-1.1.jar",
+                 "7b240bad21ce8170728e7ccc5859830d5ee2363f115248ff94da6c34fe7638f7")
         command = [JAVA21, *JAVA[1:], f"@libraries/net/neoforged/neoforge/{NEO}/unix_args.txt", "nogui"]
     else:
         shutil.copy(PLUGIN, folder / "plugins")
