@@ -617,6 +617,32 @@ class ProxyOriginProducerTest {
         assertEquals(-1L, saved.getCanonicalOccurrenceTime());
     }
 
+    @Test void eitherLifecycleJournalBlocksRotationButAllowsRecoveryWithOriginalKey() throws Exception {
+        Path data = Files.createDirectory(directory.resolve("proxy"));
+        proxy.setDataFolder(data.toFile());
+        Files.copy(directory.resolve("secretkey.key"), data.resolve("secretkey.key"));
+        when(proxy.getConfig().getBungeeMethod()).thenReturn("MYSQL");
+        NeoForgeProxyOriginFixture.create(data);
+        var current = ReflectiveAccess.call(VotingPluginProxy.class.getName(), proxy,
+                "createProxyOriginSigners", new String[] {"BungeeMethod"}, new Object[] {BungeeMethod.MYSQL});
+        set("proxyOriginSigners", current);
+        Path key = data.resolve("synthetic-proxy-private.key");
+        byte[] original = Files.readAllBytes(key);
+        var pending = proxy.snapshotIncomingVoteForRestart(new com.bencodez.votingplugin.proxy.PendingIncomingVote(
+                java.util.UUID.randomUUID(), "Alex", "site", 2000L));
+        for (var journal : List.of(new com.bencodez.votingplugin.proxy.PendingIncomingVoteJournal(data),
+                com.bencodez.votingplugin.proxy.PendingIncomingVoteJournal.rescue(data))) {
+            journal.replace(List.of(pending));
+            NeoForgeProxyOriginFixture.create(data);
+            assertThrows(IllegalStateException.class, proxy::validateReplacementTransportSecurity);
+            Files.write(key, original);
+            assertDoesNotThrow(proxy::validateReplacementTransportSecurity);
+            journal.replace(List.of());
+        }
+        NeoForgeProxyOriginFixture.create(data);
+        assertDoesNotThrow(proxy::validateReplacementTransportSecurity);
+    }
+
     @Test void pendingVotePreventsIssuerRotationAndRemoval() throws Exception {
         var cache = durableCache();
         set("voteCacheHandler", cache);

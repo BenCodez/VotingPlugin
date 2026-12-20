@@ -4529,8 +4529,18 @@ public abstract class VotingPluginProxy {
 		VoteCacheHandler cache = getVoteCacheHandler();
 		if (!liveVoteRetries.isEmpty() || !multiProxyVoteRetries.isEmpty()
 				|| reliableVoteDeliveryOutbox != null && reliableVoteDeliveryOutbox.size() > 0
-				|| cache != null && cache.hasPendingOriginVotes()) {
+				|| cache != null && cache.hasPendingOriginVotes() || hasPendingLifecycleVotes()) {
 			throw new IllegalStateException("Drain pending votes before changing proxy signing keys or proxy identity");
+		}
+	}
+
+	private boolean hasPendingLifecycleVotes() {
+		Path directory = getDataFolderPlugin().toPath();
+		try {
+			return !new PendingIncomingVoteJournal(directory).load().isEmpty()
+					|| !PendingIncomingVoteJournal.rescue(directory).load().isEmpty();
+		} catch (IOException unreadable) {
+			throw new IllegalStateException("Cannot verify pending lifecycle votes before changing signing keys", unreadable);
 		}
 	}
 

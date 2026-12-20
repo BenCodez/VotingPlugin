@@ -40,7 +40,7 @@ it or configure the network-wide `secretkey.key` as this key. The plugin does no
 generate, download or enroll these keys automatically.
 
 Before rotating or removing a signing key or renaming the proxy, pause new votes and drain
-the proxy vote cache, retry queues and delivery outbox. Reload refuses these changes while
+the proxy vote cache, retry queues, primary and rescue lifecycle journals, and delivery outbox. Reload refuses these changes while
 votes remain pending because another target can depend on an earlier issuer. A failed
 preflight retains the installed identity and signing keys. Restore the original files
 before restarting after a refused reload. A cold start cannot recover a deleted private key.
