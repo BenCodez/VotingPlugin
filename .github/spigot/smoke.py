@@ -21,7 +21,8 @@ from platforms import HOST, ROOT, database, download, install_backend, install_p
 PLAYER = "SmokeVoter"
 SITES = ("FirstSite", "SecondSite")
 ERROR = re.compile(r"(?:ERROR|SEVERE)\]:?\s*\[VotingPlugin\]|Detected yml error|"
-                   r"Scheduled NeoForge reward replay failed|Error occurred while (?:enabling|disabling) VotingPlugin", re.I)
+                   r"Scheduled NeoForge reward replay failed|NeoForge shutdown failed|"
+                   r"Error occurred while (?:enabling|disabling) VotingPlugin", re.I)
 
 
 HTTP_RECOVERY = "Retaining HTTP transport until persisted deliveries are acknowledged"
