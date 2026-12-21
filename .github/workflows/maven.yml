@@ -78,6 +78,15 @@ jobs:
           fi
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install PyYAML==6.0.3
+      - name: Build the VotifierPlus fixture
+        if: matrix.suite == 'neoforge'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir receiver
+          curl -fsSL --retry 3 https://codeload.github.com/BenCodez/VotifierPlus/tar.gz/1453b2e88a174e8fd08ac213d22431c00ff4844f | tar -xz -C receiver --strip-components=1
+          mvn -B -f receiver/VotifierPlus/pom.xml -DskipTests package
+          cp receiver/VotifierPlus/target/VotifierPlus.jar vp/
       - name: Run live checks
         working-directory: ${{ runner.temp }}/vp
         env:

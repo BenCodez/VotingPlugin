@@ -18,6 +18,8 @@ from contextlib import ExitStack, closing, contextmanager
 
 import yaml
 
+import features
+
 from platforms import HOST, ROOT, database, download, install_backend, install_proxy, write
 
 PLAYER = "SmokeVoter"
@@ -322,6 +324,8 @@ def network(suite, method):
                   SpigotServers=sockets, Redis=dict(Host=HOST, Port=6379),
                   HTTP=dict(Host=HOST, Port=1297, PublicEndpoint="https://127.0.0.1:1297/"),
                   MQTT=dict(ClientID="proxy", BrokerURL="tcp://127.0.0.1:1883"))
+    if bungee:
+        config["WaitUntilVoteDelay"] = {"FirstSite": dict(ServiceSite="FirstSite", VoteDelay=24)}
     if neo:
         config["ProxyBroadcast"] = dict(Enabled=True, Scope=dict(Mode="ALL_EXCEPT", Servers=["neoforge"]))
     write(data / "bungeeconfig.yml", config)
@@ -402,6 +406,23 @@ def network(suite, method):
                 if neo:
                     neo_receipt(mod_data, completed[0], 1)
                 print("Restart preserved first vote", method)
+            if index == 2 and method in ("REDIS", "MYSQL") and not bungee:
+                # Drop existing connections with the JVMs still running.
+                if method == "REDIS":
+                    subprocess.run(["docker", "restart", "redis"], check=True, timeout=60)
+                else:
+                    subprocess.run(["sudo", "systemctl", "restart", "mysql"], check=True, timeout=90)
+                wait_for_sockets({6379 if method == "REDIS" else 3306}, listening=True)
+                for backend in backends:
+                    verify(backend, 1)
+            if index == 2 and neo:
+                # Retry the exact ID from before restart. The following distinct
+                # vote is the processing barrier for the final receipt count.
+                proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite {completed[0]}")
+                proxy.expect(f"Vote sent for {PLAYER} on FirstSite")
+            if index == 2 and bungee:
+                proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite {uuid.uuid4()}")
+                proxy.expect(f"Vote sent for {PLAYER} on FirstSite")
             vote_id = str(uuid.uuid4())
             proxy.send(f"votingpluginproxy vote {PLAYER} {site} {vote_id}")
             proxy.expect(f"Vote sent for {PLAYER} on {site}")
@@ -444,6 +465,13 @@ def main(suite):
         methods = {"velocity": ["REDIS", "MYSQL", "MQTT", "SOCKETS", "HTTP", "PLUGINMESSAGING"],
                    "bungee": ["REDIS"], "neoforge": ["SOCKETS"]}[suite]
         stages = {m: lambda m=m: network(suite, m) for m in methods}
+    if suite == "standalone":
+        stages["NuVotifier and player features"] = lambda: features.network_votes(server, configure, verify, False)
+    elif suite == "bungee":
+        for storage in ("sqlite", "mysql"):
+            stages["Upgrade " + storage] = lambda storage=storage: features.upgrade(server, configure, verify, storage)
+    elif suite == "neoforge":
+        stages["Concurrent VotifierPlus"] = lambda: features.network_votes(server, configure, verify, True)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     failed = []
     for name, run in stages.items():
