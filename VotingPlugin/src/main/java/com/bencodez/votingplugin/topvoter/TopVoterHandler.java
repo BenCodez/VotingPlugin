@@ -23,6 +23,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 
+import com.bencodez.advancedcore.api.time.TimeChangeTransition;
 import com.bencodez.advancedcore.api.time.TimeType;
 import com.bencodez.advancedcore.api.time.events.DateChangedEvent;
 import com.bencodez.advancedcore.api.time.events.DayChangeEvent;
@@ -184,7 +185,7 @@ public class TopVoterHandler implements Listener {
 				storeTopVoters(TopVoter.Daily);
 			}
 
-			plugin.getUserManager().copyColumnData(TopVoter.Daily.getColumnName(), TopVoter.Daily.getLastColumnName());
+			archiveUnlessShared(TopVoter.Daily, event.getTransition());
 			if (plugin.getConfigFile().isUseVoteStreaks() || plugin.getConfigFile().isUseHighestTotals()) {
 				plugin.getUserManager().forEachUserKeys((uuid, columns) -> {
 					VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, false);
@@ -260,7 +261,7 @@ public class TopVoterHandler implements Listener {
 				}
 			}
 			if (!bungeeHandleResets()) {
-				resetTotals(TopVoter.Daily);
+				resetPeriod(TopVoter.Daily, event.getTransition());
 			}
 
 			if (plugin.getStorageType().equals(UserStorage.MYSQL)) {
@@ -287,8 +288,7 @@ public class TopVoterHandler implements Listener {
 			plugin.getLogger().info("Saving TopVoters Monthly");
 			storeTopVoters(TopVoter.Monthly);
 			if (!bungeeHandleResets()) {
-				plugin.getUserManager().copyColumnData(TopVoter.Monthly.getColumnName(),
-						TopVoter.Monthly.getLastColumnName());
+				archiveUnlessShared(TopVoter.Monthly, event.getTransition());
 			}
 			LocalDateTime lastMonthTime = plugin.getTimeChecker().getTime().minusMonths(1);
 			if (plugin.getConfigFile().isUseHighestTotals() || plugin.getConfigFile().isUseVoteStreaks()) {
@@ -387,7 +387,7 @@ public class TopVoterHandler implements Listener {
 				}
 			}
 			if (!bungeeHandleResets()) {
-				resetTotals(TopVoter.Monthly);
+				resetPeriod(TopVoter.Monthly, event.getTransition());
 			}
 
 			if (plugin.getStorageType().equals(UserStorage.MYSQL)) {
@@ -436,8 +436,7 @@ public class TopVoterHandler implements Listener {
 				storeTopVoters(TopVoter.Weekly);
 			}
 
-			plugin.getUserManager().copyColumnData(TopVoter.Weekly.getColumnName(),
-					TopVoter.Weekly.getLastColumnName());
+			archiveUnlessShared(TopVoter.Weekly, event.getTransition());
 			if (plugin.getConfigFile().isUseVoteStreaks() || plugin.getConfigFile().isUseHighestTotals()) {
 				plugin.getUserManager().forEachUserKeys((uuid, columns) -> {
 					VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, false);
@@ -519,7 +518,7 @@ public class TopVoterHandler implements Listener {
 				}
 			}
 			if (!bungeeHandleResets()) {
-				resetTotals(TopVoter.Weekly);
+				resetPeriod(TopVoter.Weekly, event.getTransition());
 			}
 
 			if (plugin.getStorageType().equals(UserStorage.MYSQL)) {
@@ -536,6 +535,25 @@ public class TopVoterHandler implements Listener {
 	 */
 	public void register() {
 		plugin.getServer().getPluginManager().registerEvents(this, plugin);
+	}
+
+	private boolean sharedLocalReset(TimeChangeTransition transition) {
+		return transition != null && plugin.getStorageType() == UserStorage.MYSQL
+				&& plugin.getBungeeSettings().isUseBungeecoord() && !bungeeHandleResets();
+	}
+
+	private void archiveUnlessShared(TopVoter period, TimeChangeTransition transition) {
+		if (!sharedLocalReset(transition)) {
+			plugin.getUserManager().copyColumnData(period.getColumnName(), period.getLastColumnName());
+		}
+	}
+
+	private void resetPeriod(TopVoter period, TimeChangeTransition transition) {
+		if (sharedLocalReset(transition)) {
+			SharedPeriodReset.apply(plugin.getMysql(), period, transition);
+		} else {
+			resetTotals(period);
+		}
 	}
 
 	/**
