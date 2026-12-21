@@ -16,6 +16,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.base_ref == 'ci/live-platform-matrix' && '0' || '1' }}
+      - name: Include master changes in stacked integration build
+        if: github.base_ref == 'ci/live-platform-matrix'
+        run: |
+          # The parent PR relies on master's external SQLite packaging.
+          # Combine only in this disposable checkout, without pushing any merge.
+          git rev-parse origin/master
+          git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff origin/master
       - name: Set up JDK 21
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
