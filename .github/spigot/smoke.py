@@ -18,6 +18,7 @@ from contextlib import ExitStack, closing, contextmanager
 
 import yaml
 
+import control
 import features
 import identity
 import rollovers
@@ -338,6 +339,8 @@ def network(suite, method):
         config["WaitUntilVoteDelay"] = {"FirstSite": dict(ServiceSite="FirstSite", VoteDelay=24)}
     if neo:
         config["ProxyBroadcast"] = dict(Enabled=True, Scope=dict(Mode="ALL_EXCEPT", Servers=["neoforge"]))
+    peer = control.Control(data)
+    config["Control"] = dict(control.connect("proxy1"), Hosted=peer.hosted)
     write(data / "bungeeconfig.yml", config)
     private = method == "HTTP"
     outgoing = data / "http/outgoing-v1"
@@ -362,7 +365,7 @@ def network(suite, method):
                 pending = list(outgoing.glob("*/*.json"))
             proxy = stack.enter_context(server(folder, cmd, "Listening on",
                                                "end" if bungee else "shutdown",
-                                               private, recovering=bool(pending)))
+                                               True, recovering=bool(pending)))
             proxy.expect("Checking status with method: " + method, "votingpluginproxy status")
             backends = []
             for i, name in enumerate(names):
@@ -385,10 +388,14 @@ def network(suite, method):
                         code = proxy.expect(r"(\S{60,})$").group(1)
                         settings["HTTP"] = dict(ConnectionCode=code)
                     configure(backend, None if neo else db, settings, automatic=is_mod)
+                    if not is_mod:
+                        if method in ("MYSQL", "MQTT", "REDIS"):
+                            shutil.copy(data / "secretkey.key", backend)
+                        control.backend(backend, name)
                     launches[name] = backend, launch
                 backend, launch = launches[name]
                 ready = "VotingPlugin NeoForge started.*proxy delivery active" if is_mod else r"Done \("
-                proc = stack.enter_context(server(target, launch, ready, private=private))
+                proc = stack.enter_context(server(target, launch, ready, private=True))
                 if is_mod:
                     mod_data = backend
                 else:
@@ -399,6 +406,7 @@ def network(suite, method):
                     backend.expect(f"Carrier{i} joined the game")
             if method == "SOCKETS":
                 wait_for_sockets(ports, listening=True)
+            control.network(peer, data, launches, index)
             proxy.send("votingpluginproxy status")
             proxy.expect("Checking status with method: " + method)
             proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
@@ -456,6 +464,7 @@ def network(suite, method):
                 clients.send("switch")
                 backends[1].expect("Carrier0 joined the game")
                 verify(backends[1], 1, "Carrier0")
+        control.wait("proxy shutdown", control.closed, 30)
     if neo:
         # Check on-disk state after the proxy and mod have both stopped.
         neo_receipt(mod_data, completed[-1], 2)
@@ -476,6 +485,7 @@ def main(suite):
                    "bungee": ["REDIS"], "neoforge": ["SOCKETS"]}[suite]
         stages = {m: lambda m=m: network(suite, m) for m in methods}
     if suite == "standalone":
+        stages["Control lifecycle"] = lambda: control.standalone(server, configure, verify, install_backend)
         stages["NuVotifier and player features"] = lambda: features.network_votes(server, configure, verify, False)
     elif suite == "bungee":
         for storage in ("sqlite", "mysql"):
