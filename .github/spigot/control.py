@@ -1,17 +1,23 @@
 """Live Control peer for disposable CI servers. Never log credentials or response bodies."""
+import base64
 import hashlib
 import http.cookiejar
 import json
+import os
 import secrets
 import shutil
 import socket
+import subprocess
 import time
+from contextlib import contextmanager
+from pathlib import Path
 import urllib.error
 import urllib.request
 
 import yaml
 
-from platforms import ROOT, download, write
+from features import vote
+from platforms import ROOT, database, download, write
 
 URL = "https://github.com/BenCodez/VotingPlugin-Control/releases/download/v1.1.3/votingplugin-control.jar"
 SHA = "1066abe848f51bd12230770ef5434a8021d979f4b89abbd453e2e57e64fc8638"
@@ -57,6 +63,7 @@ class Control:
         self.jar = data / "control/votingplugin-control.jar"
         self.password = secrets.token_urlsafe(24)
         self.credentials = {}
+        self.canary = secrets.token_hex(16)
         self.hosted = dict(Enabled=True, Port=18080, AutoUpdate=False,
                            AutoDownload=provision, DownloadUrl=URL, Sha256=SHA)
         if not provision:
@@ -79,7 +86,7 @@ class Control:
             raise RuntimeError(f"Control {path} HTTP {error.code}") from None
         if deny:
             raise AssertionError("Unexpected success " + path)
-        if any(secret.encode() in raw for secret in [self.password, *self.credentials.values()]):
+        if any(secret.encode() in raw for secret in [self.password, self.canary, *self.credentials.values()]):
             raise AssertionError("Control exposed a private value")
         return json.loads(raw) if raw else None
 
@@ -105,6 +112,14 @@ class Control:
         self.csrf = session["csrfToken"]
         assert self.api("auth/session")["csrfToken"] == self.csrf
         self.api("enrollments", {"nodeId": "invalid-csrf"}, csrf=False, deny=(401, 403))
+
+    def rotation(self):
+        first = self.api("enrollments", dict(nodeId="spare"))
+        second = self.api("enrollments", dict(nodeId="spare"))
+        assert first["credential"] != second["credential"]
+        assert "spare" in self.api("enrollments")["nodeIds"]
+        assert self.api("enrollments/spare", method="DELETE")["revoked"]
+        assert "spare" not in self.api("enrollments")["nodeIds"]
 
     def nodes(self, paths):
         def registered():
@@ -163,10 +178,21 @@ class Control:
     def read(self, nodes, file):
         return self.configuration("read", nodes, dict(domain="file", fileName=file))
 
+    def logging(self):
+        overview = self.inspect("local", "overview")
+        assert overview["voteLoggingEnabled"] and overview["voteLogReadable"]
+        entries = wait("logged network vote", lambda: self.inspect(
+            "local", "vote-log-search", player="ShopTester", limit="10")["entries"])
+        summary = self.inspect("local", "vote-log-summary", days="30")
+        assert summary["total"] >= 1 and summary["uniqueVoters"] >= 1
+        vote_id = entries[0]["voteId"]
+        trace = self.inspect("local", "vote-trace", voteId=vote_id)
+        assert trace["found"] and any(e["voteId"] == vote_id for e in trace["events"])
+
     def doctor(self, nodes):
         for node, details in nodes.items():
-            if "data.network-health.v1" in details["acceptedCapabilities"]:
-                self.inspect(node, "network-health")
+            assert "data.network-health.v1" in details["acceptedCapabilities"]
+            self.inspect(node, "network-health")
         report = self.api("network-doctor")
         assert report["registrySnapshot"] and report["checks"]
 
@@ -183,7 +209,7 @@ def quick(preset, **options):
     return dict(domain="quick-setup", preset=preset, options=options)
 
 
-def network(control, data, launches, index):
+def network(control, data, launches, index, method):
     control.login(index == 1)
     paths = {"proxy1": data, **{n: pair[0] for n, pair in launches.items() if n != "neoforge"}}
     nodes = control.nodes(paths)
@@ -193,13 +219,45 @@ def network(control, data, launches, index):
         targets = [name for name in paths if name != "proxy1"]
         read = control.read(targets, "VoteSites.yml")
         assert all("FirstSite" in content(read, name) for name in targets)
-        if len(targets) == 2:
+        if method == "REDIS":
+            sync(control, launches)
+        elif len(targets) == 2:
             control.preview(["beta"], quick("sync-vote-sites", sourceContent=content(read, "alpha")))
     control.logout()
 
 
-def exercise(peer, data, console, verify):
+def network_reward(peer, data, console, verify, server):
+    folder = data.parent.parent
+    proposal = json.dumps(dict(scope="site", site="ControlSite",
+                               commands=["say CI-Control-%player%"], playerMessages=["Thanks %player%"],
+                               broadcastMessages=[], items=[], money=0, permissions=[],
+                               chancePercent=100, onlineOnly=True))
+    path = data / "VoteSites.yml"
+    before = path.read_bytes()
+    simulation = peer.inspect("local", "reward-simulation", proposal=proposal)
+    assert simulation["valid"] and not simulation["sideEffects"] and not simulation["wouldExecute"]
+    approval = peer.preview(["local"], quick("reward-builder", proposal=proposal))
+    assert path.read_bytes() == before
+    peer.apply(approval)
+    key = folder / "public.der"
+    key.write_bytes(base64.b64decode((data.parent / "Votifier/rsa/public.key").read_bytes()))
+    vote(key, "ShopTester", "ControlSite")
+    verify(console, 1, "ShopTester")
+    marker = "[Server] CI-Control-ShopTester"
+    log = folder / "console.log"
+    assert marker not in log.read_text(errors="replace")
+    client = folder / "client"
+    client.mkdir()
+    with server(client, ["node", folder / "shop.cjs"], "Player ready", private=True):
+        wait("offline reward", lambda: marker in log.read_text(errors="replace"))
+        verify(console, 1, "ShopTester")
+    assert log.read_text(errors="replace").count(marker) == 1
+
+
+def exercise(peer, data, console, verify, server):
     nodes = peer.nodes({"local": data})
+    peer.rotation()
+    named_reward(peer, data)
     peer.doctor(nodes)
     assert peer.inspect("local", "overview")["pluginVersion"]
     peer.inspect("local", "diagnostics")
@@ -218,9 +276,9 @@ def exercise(peer, data, console, verify):
     assert resolved["matched"] and not resolved["sideEffects"]
     health = peer.inspect("local", "vote-site-health", days="30")
     assert "ControlSite" in json.dumps(health["sites"])
-    console.send("adminvote vote ControlVoter ControlSite")
-    verify(console, 1, "ControlVoter")
-    player = peer.inspect("local", "player", name="ControlVoter")
+    network_reward(peer, data, console, verify, server)
+    peer.logging()
+    player = peer.inspect("local", "player", name="ShopTester")
     assert player["found"] and int(player["points"]) == 3
     assert not peer.inspect("local", "player", name="NoSuchVoter")["found"]
     read = peer.read(["local"], "Config.yml")
@@ -236,12 +294,14 @@ def exercise(peer, data, console, verify):
     original = path.read_text()
     path.write_text(original.replace("PointsOnVote: 3", "PointsOnVote: 4", 1))
     stale = peer.configuration("apply", approval=approval, expected="COMPLETED_WITH_ERRORS")
-    assert not stale["results"]["local"]["success"]
+    assert stale["results"]["local"]["code"] == "STALE_REVISION"
     assert yaml.safe_load(path.read_text())["PointsOnVote"] == 4
     peer.apply(peer.preview(["local"], proposal))
-    assert yaml.safe_load(path.read_text())["Database"]["Password"] == peer.credentials["canary"]
-    console.send("adminvote vote ControlVoter FirstSite")
-    verify(console, 2, "ControlVoter", 8)
+    assert yaml.safe_load(path.read_text())["Database"]["Password"] == peer.canary
+    console.send("adminvote vote ShopTester FirstSite")
+    verify(console, 2, "ShopTester", 8)
+    changed = peer.inspect("local", "player", name="ShopTester")
+    assert changed["totals"]["allTime"] == 2 and changed["points"] == 8
     peer.logout()
 
 
@@ -249,17 +309,27 @@ def standalone(server, configure, verify, install_backend):
     folder = ROOT / "control-live"
     data, cmd = install_backend(folder, "paper", 25566, "1.21.8")
     configure(data)
+    download("https://github.com/NuVotifier/NuVotifier/releases/download/v2.7.3/nuvotifier.jar",
+             data.parent / "NuVotifier.jar")
+    receiver = data.parent / "Votifier"
+    receiver.mkdir()
+    write(receiver / "config.yml", {"host": "127.0.0.1", "port": 8192, "disable-v1-protocol": False,
+                                    "forwarding": {"method": "none"}})
+    subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
+                    "mineflayer@4.39.1"], cwd=folder, check=True)
+    shutil.copy(Path(__file__).with_name("shop.cjs"), folder)
+    (data / "Rewards").mkdir(exist_ok=True)
+    write(data / "Rewards/Live.yml", {"Commands": ["say before-live"]})
     peer = Control(data, provision=True)
     backend(data, "local", peer.hosted)
     path = data / "Config.yml"
     config = yaml.safe_load(path.read_text())
-    secret = secrets.token_hex(16)
-    config["Database"] = {"Password": secret}
+    config["Database"] = {"Password": peer.canary}
+    config["VoteLogging"] = dict(Enabled=True, UseMainMySQL=False, PurgeDays=30, **database("controlvotes"))
     write(path, config)
     with server(folder, cmd, private=True) as console:
         peer.login(True)
-        peer.credentials["canary"] = secret
-        exercise(peer, data, console, verify)
+        exercise(peer, data, console, verify, server)
     wait("shutdown", closed, 30)
     # Keep the connector enabled but deliberately start without the service.
     config = yaml.safe_load(path.read_text())
@@ -267,12 +337,12 @@ def standalone(server, configure, verify, install_backend):
     write(path, config)
     with server(folder, cmd, private=True) as console:
         assert closed()
-        verify(console, 2, "ControlVoter", 8)
-        console.send("adminvote vote ControlVoter SecondSite")
-        verify(console, 3, "ControlVoter", 13)
+        verify(console, 2, "ShopTester", 8)
+        console.send("adminvote vote ShopTester SecondSite")
+        verify(console, 3, "ShopTester", 13)
         console.send("adminvote reload")
         console.expect("VotingPlugin v.+ reloaded!")
-        verify(console, 3, "ControlVoter", 13)
+        verify(console, 3, "ShopTester", 13)
     config["Control"]["Hosted"]["Enabled"] = True
     write(path, config)
     with server(folder, cmd, private=True) as console:
@@ -281,6 +351,131 @@ def standalone(server, configure, verify, install_backend):
         assert peer.api("snapshots/" + peer.snapshot)["name"] == "baseline"
         assert peer.api("operations")["items"]
         assert "ControlSite" in content(peer.read(["local"], "VoteSites.yml"), "local")
-        verify(console, 3, "ControlVoter", 13)
+        verify(console, 3, "ShopTester", 13)
         peer.logout()
     wait("shutdown", closed, 30)
+
+
+def switch(peer, proxy, launches, backends, verify):
+    """Use the existing Redis network only after all original restart checks."""
+    peer.login(False)
+    targets = ["proxy1", "alpha", "beta"]
+    routing = peer.configuration("read", ["proxy1"])
+    assert routing["results"]["proxy1"]["configuration"]["sendVotesToAllServers"]
+    for method in ("MYSQL", "REDIS"):
+        approval = peer.preview(targets, quick("proxy-method", method=method))
+        peer.apply(approval)
+        proxy.expect("Checking status with method: " + method, "votingpluginproxy status", timeout=90)
+        for data, _ in launches.values():
+            assert yaml.safe_load((data / "BungeeSettings.yml").read_text())["BungeeMethod"] == method
+        name = "Switch" + method
+        proxy.send(f"votingpluginproxy vote {name} SecondSite")
+        proxy.expect(f"Vote sent for {name} on SecondSite")
+        for console in backends:
+            console.expect(f"wire vote received from {name}/.* on SecondSite", timeout=90)
+            verify(console, 1, name)
+    peer.logout()
+
+
+def sync(peer, launches):
+    source, target = [launches[n][0] / "VoteSites.yml" for n in ("alpha", "beta")]
+    before = source.read_bytes()
+    original = yaml.safe_load(target.read_text())["VoteSites"]["FirstSite"]["Rewards"]
+    source_content = content(peer.read(["alpha"], "VoteSites.yml"), "alpha")
+    peer.apply(peer.preview(["beta"], quick("sync-vote-sites", sourceContent=source_content)))
+    assert before == source.read_bytes()
+    first = yaml.safe_load(target.read_text())["VoteSites"]["FirstSite"]
+    assert first["Name"] == "Source Site" and first["Rewards"] == original
+    targets = ["alpha", "beta"]
+    peer.apply(peer.preview(targets, quick("auto-create-vote-sites", enabled="false")))
+    for node in targets:
+        assert peer.inspect(node, "overview")["autoCreateVoteSites"] is False
+
+
+def named_reward(peer, data):
+    file = "Rewards/Live.yml"
+    assert "Live" in json.dumps(peer.inspect("local", "reward-file-inventory")["files"])
+    original = content(peer.read(["local"], file), "local")
+    assert "before-live" in original
+    proposal = dict(domain="file", fileName=file, content=original.replace("before-live", "after-live"))
+    peer.apply(peer.preview(["local"], proposal))
+    assert "after-live" in (data / file).read_text()
+    assert "after-live" in content(peer.read(["local"], file), "local")
+
+
+def platform(peer, data, first):
+    peer.login(first)
+    peer.nodes({"local": data})
+    assert peer.inspect("local", "overview")["pluginVersion"]
+    if first:
+        for preset in ("common-settings", "vote-party", "vote-logging", "auto-create-vote-sites"):
+            result = peer.configuration("read", ["local"], quick(preset))
+            assert result["results"]["local"]["configuration"]["options"]
+        path = data / "VoteSites.yml"
+        before = path.read_bytes()
+        result = peer.configuration("preview", ["local"], dict(domain="file", fileName=path.name,
+                                    content="VoteSites: [invalid"), expected="COMPLETED_WITH_ERRORS")
+        assert not result.get("approvalToken") and before == path.read_bytes()
+    peer.logout()
+
+
+@contextmanager
+def external_process(peer, first):
+    env = dict(os.environ, CONTROL_HOST="127.0.0.1", CONTROL_PORT="18080",
+               CONTROL_DATA_DIR=str(peer.data), CONTROL_OFFLINE_TIMEOUT_SECONDS="30")
+    with subprocess.Popen(["java", "-XX:ActiveProcessorCount=2", "-Xmx256M", "-jar", peer.jar],
+                          env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT) as proc:
+        try:
+            peer.login(first)
+            yield
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+    wait("external shutdown", closed, 20)
+
+
+def external(server, configure, verify, install_backend):
+    """Keep Paper running while an independently managed Control stops and comes back."""
+    folder = ROOT / "external"
+    data, cmd = install_backend(folder, "paper", 25566, "1.21.8")
+    configure(data)
+    backend(data, "remote")
+    peer = Control(folder)
+    (data / "control").mkdir()
+    key = data / "control/control-credential.txt"
+    with external_process(peer, True):
+        credential = peer.api("enrollments", dict(nodeId="remote"))["credential"]
+        key.write_text(credential)
+        peer.logout()
+    with server(folder, cmd, private=True) as console:
+        console.send("adminvote vote RemoteVoter FirstSite")
+        verify(console, 1, "RemoteVoter")
+        with external_process(peer, False):
+            old = peer.nodes({"remote": data})["remote"]["sessionId"]
+            assert peer.inspect("remote", "player", name="RemoteVoter")["points"] == 3
+            peer.logout()
+        console.send("adminvote vote RemoteVoter SecondSite")
+        verify(console, 2, "RemoteVoter")
+        with external_process(peer, False):
+            current = peer.nodes({"remote": data})["remote"]["sessionId"]
+            assert current == old  # Only the external service restarted.
+            verify(console, 2, "RemoteVoter")
+            assert peer.inspect("remote", "player", name="RemoteVoter")["points"] == 6
+            replacement = peer.api("enrollments", dict(nodeId="remote"))["credential"]
+            assert replacement != credential
+            key.write_text(replacement)
+            del peer.credentials["remote"]
+            console.send("adminvote reload")
+            console.expect("VotingPlugin v.+ reloaded!")
+            wait("rotated connector", lambda: any(n["sessionId"] != current and n["online"]
+                 for n in peer.api("nodes")["items"]))
+            peer.nodes({"remote": data})
+            assert peer.inspect("remote", "player", name="RemoteVoter")["points"] == 6
+            assert peer.api("enrollments/remote", method="DELETE")["revoked"]
+            assert not peer.api("enrollments")["nodeIds"]
+            verify(console, 2, "RemoteVoter")
+            peer.logout()

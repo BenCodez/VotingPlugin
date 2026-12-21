@@ -191,9 +191,17 @@ def standalone(kind, storage, version):
     folder = ROOT / (kind + storage)
     data, cmd = install_backend(folder, kind, 25566, version)
     configure(data, database("standalone") if storage == "mysql" else None)
+    peer = None
     if kind == "paper" and storage == "sqlite":
         legacy_config(data)
-    with server(folder, cmd) as backend:
+    else:
+        peer = control.Control(data)
+        control.backend(data, "local", peer.hosted)
+    with server(folder, cmd, private=bool(peer)) as backend:
+        if peer:
+            control.platform(peer, data, True)
+        else:
+            assert not (data / "control/votingplugin-control.jar").exists()
         backend.send(f"adminvote vote {PLAYER} FirstSite")
         verify(backend, 1)
         # Change the actual configuration on disk before reloading.
@@ -212,9 +220,13 @@ def standalone(kind, storage, version):
                                         ("RemovePoints", 2, 4)]:
             backend.send(f"adminvote user OtherVoter {action} {amount}")
             verify(backend, 1, "OtherVoter", balance)
-    with server(folder, cmd) as backend:
+    control.wait("shutdown", control.closed, 30)
+    with server(folder, cmd, private=bool(peer)) as backend:
+        if peer:
+            control.platform(peer, data, False)
         verify(backend, 2, points=7)
         verify(backend, 1, "OtherVoter", 4)
+    control.wait("shutdown", control.closed, 30)
 
 
 def neo_receipt(data, vote_id, expected):
@@ -392,6 +404,13 @@ def network(suite, method):
                         if method in ("MYSQL", "MQTT", "REDIS"):
                             shutil.copy(data / "secretkey.key", backend)
                         control.backend(backend, name)
+                        if method == "REDIS":
+                            path = backend / "VoteSites.yml"
+                            sites = yaml.safe_load(path.read_text())
+                            first = sites["VoteSites"]["FirstSite"]
+                            first["Name"] = "Source Site" if name == "alpha" else "Destination Site"
+                            first["Rewards"] = {"Commands": ["say CI-" + name]}
+                            write(path, sites)
                     launches[name] = backend, launch
                 backend, launch = launches[name]
                 ready = "VotingPlugin NeoForge started.*proxy delivery active" if is_mod else r"Done \("
@@ -406,7 +425,7 @@ def network(suite, method):
                     backend.expect(f"Carrier{i} joined the game")
             if method == "SOCKETS":
                 wait_for_sockets(ports, listening=True)
-            control.network(peer, data, launches, index)
+            control.network(peer, data, launches, index, method)
             proxy.send("votingpluginproxy status")
             proxy.expect("Checking status with method: " + method)
             proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
@@ -464,6 +483,8 @@ def network(suite, method):
                 clients.send("switch")
                 backends[1].expect("Carrier0 joined the game")
                 verify(backends[1], 1, "Carrier0")
+            if index == 2 and method == "REDIS":
+                control.switch(peer, proxy, launches, backends, verify)
         control.wait("proxy shutdown", control.closed, 30)
     if neo:
         # Check on-disk state after the proxy and mod have both stopped.
@@ -492,6 +513,7 @@ def main(suite):
             stages["Upgrade " + storage] = lambda storage=storage: features.upgrade(server, configure, verify, storage)
     elif suite == "neoforge":
         stages["Concurrent VotifierPlus"] = lambda: features.network_votes(server, configure, verify, True)
+        stages["External Control"] = lambda: control.external(server, configure, verify, install_backend)
     if suite == "standalone":
         stages["Calendar boundaries"] = lambda: rollovers.run(server, configure, verify, suite)
     elif suite in ("velocity", "bungee"):
