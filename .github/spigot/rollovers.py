@@ -4,6 +4,8 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import struct
+import subprocess
 import time
 import uuid
 
@@ -17,20 +19,17 @@ EVENT = re.compile(r"Time change event: (DAY|WEEK|MONTH), Fake: false", re.I)
 
 
 def position(clock, month, day, minute, second):
-    # Relative offsets keep the clock ticking at normal speed. Replace atomically
-    # so all JVMs see either the old offset or the complete new one.
+    # Update the same mapped file in place. Wall time continues at normal speed.
     target = datetime(2027, month, day, 23, minute, second, tzinfo=timezone.utc)
-    temp = clock.with_suffix(".tmp")
-    temp.write_text(f"{int(target.timestamp()) - int(time.time()):+d}\n")
-    temp.replace(clock)
+    with clock.open("r+b") as stream:
+        stream.write(struct.pack("q", int(target.timestamp()) - int(time.time())))
     print("Calendar clock positioned at", target.isoformat())
 
 
 def timed(command, clock):
     # Leave scheduling, watchdogs, file timestamps and the runner clock alone.
-    return ["env", "LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1",
-            "FAKETIME_DONT_FAKE_MONOTONIC=1", "NO_FAKE_STAT=1", "FAKETIME_CACHE_DURATION=1",
-            f"FAKETIME_TIMESTAMP_FILE={clock}", command[0], "-Duser.timezone=UTC",
+    return ["env", f"LD_PRELOAD={clock.with_suffix('.so')}",
+            f"VP_CALENDAR_OFFSET={clock}", command[0], "-Duser.timezone=UTC",
             "-Duser.language=en", "-Duser.country=US", *command[1:]]
 
 
@@ -73,9 +72,10 @@ def run(server, configure, verify, suite, coordinated=False):
     root = ROOT / ("calendar" + ("shared" if coordinated else "local"))
     root.mkdir()
     clock = root / "clock"
-    clock.write_text("+0\n")
-    if not Path("/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1").is_file():
-        raise RuntimeError("Install libfaketime on the x86_64 Ubuntu runner")
+    clock.write_bytes(struct.pack("q", 0))
+    subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-Wall", "-Werror",
+                    Path(__file__).with_name("calendar_clock.c"), "-ldl",
+                    "-o", clock.with_suffix(".so")], check=True)
     db = database(root.name) if network else None
     sync = dict(Enabled=coordinated, UseMainMySQL=True)
     proxy = None
