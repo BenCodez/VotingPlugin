@@ -320,6 +320,7 @@ def wait_for_sockets(ports, *, listening):
         time.sleep(1)
 
 
+@control.private_network()
 def network(suite, method):
     bungee = suite == "bungee"
     neo = suite == "neoforge"
@@ -351,8 +352,8 @@ def network(suite, method):
         config["WaitUntilVoteDelay"] = {"FirstSite": dict(ServiceSite="FirstSite", VoteDelay=24)}
     if neo:
         config["ProxyBroadcast"] = dict(Enabled=True, Scope=dict(Mode="ALL_EXCEPT", Servers=["neoforge"]))
-    peer = control.Control(data)
-    config["Control"] = dict(control.connect("proxy1"), Hosted=peer.hosted)
+    peer = control.Control(data, host=control.NETWORK)
+    config["Control"] = dict(control.connect("proxy1", control.NETWORK), Hosted=peer.hosted)
     write(data / "bungeeconfig.yml", config)
     private = method == "HTTP"
     outgoing = data / "http/outgoing-v1"
@@ -403,7 +404,7 @@ def network(suite, method):
                     if not is_mod:
                         if method in ("MYSQL", "MQTT", "REDIS"):
                             shutil.copy(data / "secretkey.key", backend)
-                        control.backend(backend, name)
+                        control.backend(backend, name, host=control.NETWORK)
                         if method == "REDIS":
                             path = backend / "VoteSites.yml"
                             sites = yaml.safe_load(path.read_text())
@@ -485,7 +486,7 @@ def network(suite, method):
                 verify(backends[1], 1, "Carrier0")
             if index == 2 and method == "REDIS":
                 control.switch(peer, proxy, launches, backends, verify)
-        control.wait("proxy shutdown", control.closed, 30)
+        control.wait("proxy shutdown", lambda: control.closed(control.NETWORK), 30)
     if neo:
         # Check on-disk state after the proxy and mod have both stopped.
         neo_receipt(mod_data, completed[-1], 2)

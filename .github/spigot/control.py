@@ -21,7 +21,21 @@ from platforms import ROOT, database, download, write
 
 URL = "https://github.com/BenCodez/VotingPlugin-Control/releases/download/v1.1.3/votingplugin-control.jar"
 SHA = "1066abe848f51bd12230770ef5434a8021d979f4b89abbd453e2e57e64fc8638"
-ENDPOINT = "http://127.0.0.1:18080"
+LOCAL = "127.0.0.1"
+NETWORK = "10.254.231.19"
+PORT = 18080
+
+
+@contextmanager
+def private_network():
+    # HostedControlManager intentionally refuses backend enrollment through
+    # 127/8. Assign a private host-only address on this disposable CI runner.
+    args = [NETWORK + "/32", "dev", "lo", "scope", "host"]
+    subprocess.run(["sudo", "ip", "address", "add", *args], check=True)
+    try:
+        yield
+    finally:
+        subprocess.run(["sudo", "ip", "address", "del", *args], check=True)
 
 
 def wait(label, probe, seconds=90):
@@ -34,37 +48,38 @@ def wait(label, probe, seconds=90):
     raise TimeoutError("Control " + label)
 
 
-def closed():
+def closed(host=LOCAL):
     with socket.socket() as sock:
         sock.settimeout(1)
-        return sock.connect_ex(("127.0.0.1", 18080)) != 0
+        return sock.connect_ex((host, PORT)) != 0
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def connect(node):
-    return dict(Enabled=True, Endpoint=ENDPOINT, NodeId=node, HeartbeatSeconds=10)
+def connect(node, host=LOCAL):
+    return dict(Enabled=True, Endpoint=f"http://{host}:{PORT}", NodeId=node, HeartbeatSeconds=10)
 
 
-def backend(data, name, hosted=None):
+def backend(data, name, hosted=None, host=LOCAL):
     path = data / "Config.yml"
     config = yaml.safe_load(path.read_text())
-    config["Control"] = dict(Backend=connect(name))
+    config["Control"] = dict(Backend=connect(name, host))
     if hosted:
         config["Control"]["Hosted"] = hosted
     write(path, config)
 
 
 class Control:
-    def __init__(self, data, *, provision=False):
+    def __init__(self, data, *, provision=False, host=LOCAL):
+        self.endpoint = f"http://{host}:{PORT}"
         self.data = data / "control/data"
         self.jar = data / "control/votingplugin-control.jar"
         self.password = secrets.token_urlsafe(24)
         self.credentials = {}
         self.canary = secrets.token_hex(16)
-        self.hosted = dict(Enabled=True, Port=18080, AutoUpdate=False,
+        self.hosted = dict(Enabled=True, Host=host, Port=PORT, AutoUpdate=False,
                            AutoDownload=provision, DownloadUrl=URL, Sha256=SHA)
         if not provision:
             self.jar.parent.mkdir(exist_ok=True)
@@ -74,7 +89,7 @@ class Control:
         headers = {"Content-Type": "application/json"}
         if self.csrf and csrf:
             headers["X-CSRF-Token"] = self.csrf
-        req = urllib.request.Request(ENDPOINT + "/api/v1/" + path,
+        req = urllib.request.Request(self.endpoint + "/api/v1/" + path,
                                      json.dumps(body).encode() if body is not None else None,
                                      headers, method=method)
         try:
@@ -126,7 +141,16 @@ class Control:
             nodes = {n["nodeId"]: n for n in self.api("nodes")["items"] if n["online"]}
             return nodes if set(nodes) == set(paths) else None
 
-        nodes = wait("online " + ",".join(paths), registered, 120)
+        try:
+            nodes = wait("online " + ",".join(paths), registered, 90)
+        except TimeoutError:
+            enrolled = self.api("enrollments")["nodeIds"]
+            online = [n["nodeId"] for n in self.api("nodes")["items"] if n["online"]]
+            for node, data in paths.items():
+                key = data / "control/control-credential.txt"
+                print(node, "credential present", key.exists() and key.stat().st_size > 0,
+                      "enrolled", node in enrolled, "online", node in online)
+            raise
         assert set(self.api("enrollments")["nodeIds"]) == set(paths)
         for name, data in paths.items():
             key = (data / "control/control-credential.txt").read_text().strip()
@@ -349,7 +373,8 @@ def standalone(server, configure, verify, install_backend):
         peer.login(False)
         peer.nodes({"local": data})
         assert peer.api("snapshots/" + peer.snapshot)["name"] == "baseline"
-        assert peer.api("operations")["items"]
+        history = peer.api("operations")["items"]
+        assert any(entry["recovered"] and not entry["retryable"] for entry in history)
         assert "ControlSite" in content(peer.read(["local"], "VoteSites.yml"), "local")
         verify(console, 3, "ShopTester", 13)
         peer.logout()
@@ -387,7 +412,20 @@ def sync(peer, launches):
     first = yaml.safe_load(target.read_text())["VoteSites"]["FirstSite"]
     assert first["Name"] == "Source Site" and first["Rewards"] == original
     targets = ["alpha", "beta"]
-    peer.apply(peer.preview(targets, quick("auto-create-vote-sites", enabled="false")))
+    # Make one target stale after approval. Only the failed target may be retried.
+    approval = peer.preview(targets, quick("auto-create-vote-sites", enabled="false"))
+    config = launches["beta"][0] / "Config.yml"
+    original = config.read_bytes()
+    concurrent = original + b"\n# concurrent operator edit\n"
+    config.write_bytes(concurrent)
+    failed = peer.configuration("apply", approval=approval, expected="COMPLETED_WITH_ERRORS")
+    assert failed["retryable"] and failed["results"]["alpha"]["success"]
+    assert failed["results"]["beta"]["code"] == "STALE_REVISION"
+    assert config.read_bytes() == concurrent
+    config.write_bytes(original)
+    retry = peer.api("operations/" + failed["operationId"] + "/retry", {})
+    retried = peer.finish("operations/" + retry["operationId"])
+    assert set(retried["results"]) == {"beta"} and retried["sourceOperationId"] == failed["operationId"]
     for node in targets:
         assert peer.inspect(node, "overview")["autoCreateVoteSites"] is False
 
@@ -421,7 +459,7 @@ def platform(peer, data, first):
 
 @contextmanager
 def external_process(peer, first):
-    env = dict(os.environ, CONTROL_HOST="127.0.0.1", CONTROL_PORT="18080",
+    env = dict(os.environ, CONTROL_HOST=LOCAL, CONTROL_PORT=str(PORT),
                CONTROL_DATA_DIR=str(peer.data), CONTROL_OFFLINE_TIMEOUT_SECONDS="30")
     with subprocess.Popen(["java", "-XX:ActiveProcessorCount=2", "-Xmx256M", "-jar", peer.jar],
                           env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT) as proc:
