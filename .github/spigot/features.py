@@ -147,6 +147,17 @@ def player_checks(server, verify, folder, backend, key):
                 raise AssertionError(f"{name}: expected {expected}, got {count}")
             time.sleep(.25)
 
+    failures = []
+
+    def check_output(pattern, command, timeout=45):
+        # Collect independent integration mismatches in one run. Process and
+        # plugin errors still abort immediately.
+        try:
+            backend.expect(pattern, command, timeout=timeout)
+        except TimeoutError:
+            failures.append(command)
+            print("Missing expected output:", command, pattern)
+
     vote(key, player, "FirstSite")
     verify(backend, 1, player)
     marker("joined-ShopTester", 0)
@@ -161,20 +172,20 @@ def player_checks(server, verify, folder, backend, key):
         verify(backend, 2, player)
         for reward in ("party", "milestone", "streak"):
             marker(reward + "-ShopTester")
-        backend.expect(r"\$17(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
-        backend.expect("ci.voted.*true", "lp user ShopTester permission check ci.voted")
+        check_output(r"\$17(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
+        check_output(r"ci\.voted.*true", "lp user ShopTester permission check ci.voted")
         for site in ("FirstSite", "SecondSite"):
             vote(key, player, site)
             marker("rejected-" + site)
         verify(backend, 2, player)
         backend.send("adminvote backgroundupdate")
-        backend.expect("Rank ShopTester 2 Points 6",
+        check_output("Rank ShopTester 2 Points 6",
                        "papi parse ShopTester Rank %votingplugin_top_all_1% "
                        "%votingplugin_top_allvotes_1% Points %votingplugin_points%", timeout=90)
         client.send("shop")
         client.expect("Clicked diamond")
         verify(backend, 2, player, 3)
-        backend.expect(r"Found 1 matching item\(s\) on player ShopTester",
+        check_output(r"Found 1 matching item\(s\) on player ShopTester",
                        "minecraft:clear ShopTester minecraft:diamond 0")
         marker("joined-ShopTester")
         marker("party-ShopTester")
@@ -184,3 +195,5 @@ def player_checks(server, verify, folder, backend, key):
         backend.expect("Cleared totals of")
         backend.expect("Periods " + values, "vote total ShopTester")
         verify(backend, 2, player, 3)
+    if failures:
+        raise AssertionError(f"Failed feature checks: {failures}")

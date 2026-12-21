@@ -1,6 +1,8 @@
 package com.bencodez.votingplugin.specialrewards.voteparty;
 
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
@@ -93,13 +95,16 @@ public final class VotePartyRewardHandler {
 	/** Dispatch to every eligible user, preserving each online player's scheduler owner. */
 	private void giveAllPlayers(VotingPluginUser triggeringUser, boolean forceBungee) {
 		plugin.debug("Trying to give all players vote party");
-		ArrayList<String> alreadyGiven = new ArrayList<>();
+		Set<String> alreadyGiven = new HashSet<>();
 		for (Player player : Bukkit.getOnlinePlayers()) {
 			VotingPluginUser user = resolveUser(triggeringUser, player.getUniqueId(), player);
 			if (!plugin.getSpecialRewardsConfig().isVotePartyGiveOnlinePlayersOnly() || user.isOnline()) {
 				giveRewardWhenLoaded(user, forceBungee, player);
 			}
+			// Offline-mode storage normalizes player names, while Bukkit preserves case.
+			// Exclude both identities when scanning the stored users below.
 			alreadyGiven.add(player.getUniqueId().toString());
+			alreadyGiven.add(user.getUUID());
 		}
 
 		for (String uuid : plugin.getVotingPluginUserManager().getAllUUIDs()) {
