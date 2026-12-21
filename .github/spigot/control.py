@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import http.cookiejar
+import http.client
 import json
 import os
 import secrets
@@ -105,15 +106,18 @@ class Control:
             raise AssertionError("Control exposed a private value")
         return json.loads(raw) if raw else None
 
-    def login(self, first):
+    def login(self, first, *, previous_launch=None):
         self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                                    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.csrf = None
 
         def healthy():
             try:
-                return self.api("health")
-            except urllib.error.URLError:
+                health = self.api("health")
+                if previous_launch is not None and health.get("launchId") in (None, previous_launch):
+                    return False
+                return health
+            except (OSError, http.client.IncompleteRead):
                 return False
 
         wait("startup", healthy, 120)
@@ -381,7 +385,7 @@ def standalone(server, configure, verify, install_backend):
     wait("shutdown", closed, 30)
 
 
-def switch(peer, proxy, launches, backends, verify):
+def switch(peer, data, proxy, launches, backends, verify):
     """Use the existing Redis network only after all original restart checks."""
     peer.login(False)
     targets = ["proxy1", "alpha", "beta"]
@@ -389,10 +393,18 @@ def switch(peer, proxy, launches, backends, verify):
     assert routing["results"]["proxy1"]["configuration"]["sendVotesToAllServers"]
     for method in ("MYSQL", "REDIS"):
         approval = peer.preview(targets, quick("proxy-method", method=method))
-        peer.apply(approval)
+        # Control acknowledges the final proxy result before reloadCore(true)
+        # stops its child JVM. Never resubmit the write across that boundary.
+        previous = peer.api("health")["launchId"]
+        op = peer.api("configuration/apply", approval)
+        peer.login(False, previous_launch=previous)
+        result = peer.finish("operations/" + op["operationId"])
+        assert result["recovered"] and set(result["results"]) == set(targets)
+        assert all(row["success"] for row in result["results"].values())
+        peer.nodes({"proxy1": data, **{name: pair[0] for name, pair in launches.items()}})
         proxy.expect("Checking status with method: " + method, "votingpluginproxy status", timeout=90)
-        for data, _ in launches.values():
-            assert yaml.safe_load((data / "BungeeSettings.yml").read_text())["BungeeMethod"] == method
+        for backend_data, _ in launches.values():
+            assert yaml.safe_load((backend_data / "BungeeSettings.yml").read_text())["BungeeMethod"] == method
         name = "Switch" + method
         proxy.send(f"votingpluginproxy vote {name} SecondSite")
         proxy.expect(f"Vote sent for {name} on SecondSite")

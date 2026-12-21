@@ -485,7 +485,7 @@ def network(suite, method):
                 backends[1].expect("Carrier0 joined the game")
                 verify(backends[1], 1, "Carrier0")
             if index == 2 and method == "REDIS":
-                control.switch(peer, proxy, launches, backends, verify)
+                control.switch(peer, data, proxy, launches, backends, verify)
         control.wait("proxy shutdown", lambda: control.closed(control.NETWORK), 30)
     if neo:
         # Check on-disk state after the proxy and mod have both stopped.
