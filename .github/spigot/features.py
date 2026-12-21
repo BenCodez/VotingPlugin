@@ -76,7 +76,7 @@ def network_votes(server, configure, verify, plus):
     else:
         install_plugins(plugins)
         subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
-                        "mineflayer@4.32.0"], cwd=folder, check=True)
+                        "mineflayer@4.39.1"], cwd=folder, check=True)
         shutil.copy(Path(__file__).with_name("shop.cjs"), folder)
     receiver = plugins / ("VotifierPlus" if plus else "Votifier")
     receiver.mkdir()
@@ -124,7 +124,13 @@ def network_votes(server, configure, verify, plus):
             for player in players:
                 verify(backend, 1, player)
             return
-        player_checks(server, verify, folder, backend, key)
+        try:
+            player_checks(server, verify, folder, backend, key)
+        except Exception:
+            for line in (folder / "console.log").read_text(errors="replace").splitlines()[-100:]:
+                if any(word in line for word in ("ShopTester", "CI-", "Rank ", "ERROR", "WARN", "Balance")):
+                    print(line)
+            raise
 
 
 def player_checks(server, verify, folder, backend, key):
@@ -150,12 +156,12 @@ def player_checks(server, verify, folder, backend, key):
         marker("joined-ShopTester")
         marker("party-ShopTester", 0)
         backend.send("essentials:eco set ShopTester 0")
-        backend.expect(r"\$0(?:\.00)?\b", "essentials:balance ShopTester")
+        backend.expect(r"\$0(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
         vote(key, player, "SecondSite")
         verify(backend, 2, player)
         for reward in ("party", "milestone", "streak"):
             marker(reward + "-ShopTester")
-        backend.expect(r"\$17(?:\.00)?\b", "essentials:balance ShopTester")
+        backend.expect(r"\$17(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
         backend.expect("ci.voted.*true", "lp user ShopTester permission check ci.voted")
         for site in ("FirstSite", "SecondSite"):
             vote(key, player, site)
@@ -168,7 +174,8 @@ def player_checks(server, verify, folder, backend, key):
         client.send("shop")
         client.expect("Clicked diamond")
         verify(backend, 2, player, 3)
-        backend.expect("Found 1 item", "minecraft:clear ShopTester minecraft:diamond 0")
+        backend.expect(r"Found 1 matching item\(s\) on player ShopTester",
+                       "minecraft:clear ShopTester minecraft:diamond 0")
         marker("joined-ShopTester")
         marker("party-ShopTester")
     backend.expect("ShopTester left the game")
