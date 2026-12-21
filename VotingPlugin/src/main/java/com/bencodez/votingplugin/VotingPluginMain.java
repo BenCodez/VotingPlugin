@@ -688,11 +688,27 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 		return backendProcessedVoteCache;
 	}
 
+	/**
+	 * Returns the same active handler as {@link #getBackendProxyHandler()}, or null when inactive.
+	 *
+	 * @deprecated Use {@link #getBackendProxyHandler()} instead.
+	 */
+	@Deprecated(since = "7.2")
+	public BungeeHandler getBungeeHandler() {
+		return (BungeeHandler) backendProxyHandler;
+	}
+
+	// Both startup and staged replacement must publish the compatibility subtype.
+	@SuppressWarnings("deprecation")
+	private BackendProxyHandler createBackendProxyHandler() {
+		return new BungeeHandler(this, getOrCreateBackendProcessedVoteCache(),
+				getOrCreateBackendOrderedVoteOverflowQueue());
+	}
+
 	private void loadBungeeHandler() {
 		BackendProxyHandler candidate = null;
 		try {
-			candidate = new BackendProxyHandler(this, getOrCreateBackendProcessedVoteCache(),
-					getOrCreateBackendOrderedVoteOverflowQueue());
+			candidate = createBackendProxyHandler();
 			candidate.load();
 			backendProxyHandler = candidate;
 		} catch (RuntimeException failure) {
@@ -1622,8 +1638,7 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 		boolean previousRequiresPreparation = previous != null
 				&& (deferredReplacementLoad || previous.requiresPreparationForReplacement()
 						|| previous.requiresRedisRetirement());
-		BackendProxyHandler replacement = new BackendProxyHandler(this, getOrCreateBackendProcessedVoteCache(),
-				getOrCreateBackendOrderedVoteOverflowQueue());
+		BackendProxyHandler replacement = createBackendProxyHandler();
 		if (!deferredReplacementLoad) {
 			try {
 				replacement.loadForReplacement();

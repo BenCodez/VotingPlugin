@@ -2,6 +2,7 @@ package com.bencodez.votingplugin.tests;
 
 import com.bencodez.votingplugin.tests.support.ReflectiveAccess;
 
+import com.bencodez.votingplugin.BungeeHandler;
 import com.bencodez.votingplugin.VotingPluginMain;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
@@ -89,6 +90,32 @@ class VotingPluginMainBackendProxyPublicationTest {
 	}
 
 	@Test
+	@SuppressWarnings("deprecation")
+	void legacyGetterSharesThePublishedHandler(@TempDir Path directory) throws Exception {
+		Method getter = VotingPluginMain.class.getMethod("getBungeeHandler");
+		assertSame(BungeeHandler.class, getter.getReturnType());
+		assertTrue(getter.isAnnotationPresent(Deprecated.class));
+		assertTrue(BungeeHandler.class.isAnnotationPresent(Deprecated.class));
+		BungeeHandler.class.getConstructor(VotingPluginMain.class);
+
+		VotingPluginMain plugin = mock(VotingPluginMain.class, CALLS_REAL_METHODS);
+		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
+		when(plugin.getDataFolder()).thenReturn(directory.toFile());
+		when(plugin.getOptions()).thenReturn(options);
+		when(options.getServer()).thenReturn("backend-1");
+		assertNull(plugin.getBungeeHandler());
+		Method load = VotingPluginMain.class.getDeclaredMethod("loadBungeeHandler");
+		load.setAccessible(true);
+		try (var handlers = org.mockito.Mockito.mockConstruction(BungeeHandler.class)) {
+			ReflectiveAccess.invoke(load, plugin, new Object[]{});
+			BungeeHandler active = handlers.constructed().get(0);
+			verify(active).load();
+			assertSame(active, plugin.getBackendProxyHandler());
+			assertSame(active, plugin.getBungeeHandler());
+		}
+	}
+
+	@Test
 	void malformedReceiptStoreDisablesOnlyBackendProxyTransport(@TempDir Path directory) throws Exception {
 		VotingPluginMain plugin = mock(VotingPluginMain.class, CALLS_REAL_METHODS);
 		AdvancedCoreConfigOptions options = mock(AdvancedCoreConfigOptions.class);
@@ -117,7 +144,7 @@ class VotingPluginMainBackendProxyPublicationTest {
 			when(previous.getMethod()).thenReturn(method);
 			when(previous.prepareForReplacement(org.mockito.ArgumentMatchers.eq(method),
 					org.mockito.ArgumentMatchers.anyLong())).thenReturn(true);
-			try (var constructed = org.mockito.Mockito.mockConstruction(BackendProxyHandler.class)) {
+			try (var constructed = org.mockito.Mockito.mockConstruction(BungeeHandler.class)) {
 				VotingPluginMain.BackendProxyRestart restart = plugin.prepareBackendProxyHandlerRestart();
 				BackendProxyHandler replacement = constructed.constructed().get(0);
 				verify(replacement, never()).loadForReplacement();
