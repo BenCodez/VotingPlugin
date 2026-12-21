@@ -1,9 +1,11 @@
 """Live integration checks. Run only in a disposable directory with VotingPlugin.jar."""
 import base64
 import errno
+import json
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -19,6 +21,8 @@ import yaml
 from platforms import HOST, ROOT, database, download, install_backend, install_proxy, write
 
 PLAYER = "SmokeVoter"
+RECOVERY_PLAYER = "RecoveryVoter"
+RECOVERY_WIRE = rf"wire vote received from {RECOVERY_PLAYER}/.* on FirstSite"
 SITES = ("FirstSite", "SecondSite")
 ERROR = re.compile(r"(?:ERROR|SEVERE)\]:?\s*\[VotingPlugin\]|Detected yml error|"
                    r"Scheduled NeoForge reward replay failed|NeoForge shutdown failed|"
@@ -32,8 +36,20 @@ class Console:
     def __init__(self, process, stream, recovering=False):
         self.recovering = recovering
         self.process = process
+        self.expected_exit = 0
         self.stream = stream
         self.partial = ""
+        self.recovery_seen = False
+
+    def simulate_outage(self):
+        # Graceful shutdown advertises BackendStopped and prevents a new
+        # vote from reaching the HTTP queue. Stop only this disposable JVM.
+        if self.process.poll() is not None:
+            raise RuntimeError("Backend exited before the simulated outage")
+        self.process.kill()
+        if self.process.wait(timeout=30) != -signal.SIGKILL:
+            raise RuntimeError("Unexpected backend exit during outage")
+        self.expected_exit = -signal.SIGKILL
 
     def send(self, command):
         self.process.stdin.write(command + "\n")
@@ -45,6 +61,9 @@ class Console:
             return ""
         line = re.sub(r"\x1b\[[0-9;]*m|§.", "", self.partial).strip()
         self.partial = ""
+        # A recovered vote can precede the server's ready line.
+        if re.search(RECOVERY_WIRE, line, re.I):
+            self.recovery_seen = True
         # The proxy emits this one startup notice at SEVERE on a durable restart.
         if self.recovering and line.endswith(HTTP_RECOVERY):
             print(HTTP_RECOVERY)
@@ -97,7 +116,7 @@ def server(folder, command, ready=r"Done \(", stop="stop", private=False, recove
                         proc.kill()
                         proc.wait()
                         raise
-            if proc.returncode or any(ERROR.search(line) for line in stream):
+            if proc.returncode != console.expected_exit or any(ERROR.search(line) for line in stream):
                 raise RuntimeError(f"Unclean shutdown {folder}")
         except BaseException:
             lines = path.read_text(errors="replace").splitlines()
@@ -209,7 +228,39 @@ def neo_receipt(data, vote_id, expected):
     raise TimeoutError(f"NeoForge receipt {vote_id}: {state}")
 
 
+def queued_vote(directory, vote_id):
+    # Match the application vote, not a heartbeat or a receipt-release message.
+    for path in directory.glob("*.json"):
+        try:
+            record = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            continue  # The transport can rename queue entries while we read.
+        envelope = json.loads(base64.urlsafe_b64decode(record["payload"] + "=="))
+        if envelope["t"] == "Vote" and envelope["f"].get("voteId") == vote_id:
+            return str(uuid.UUID(record["id"]))
+    return None
+
+
+def queue_recovery_vote(proxy, backends, directory):
+    backends[1].simulate_outage()
+    vote_id = str(uuid.uuid4())
+    proxy.send(f"votingpluginproxy vote {RECOVERY_PLAYER} FirstSite {vote_id}")
+    proxy.expect(f"Vote sent for {RECOVERY_PLAYER} on FirstSite")
+    backends[0].expect(RECOVERY_WIRE)
+    verify(backends[0], 1, RECOVERY_PLAYER)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        delivery_id = queued_vote(directory, vote_id)
+        if delivery_id:
+            print("Queued HTTP vote", vote_id, "for beta as", delivery_id)
+            return vote_id, delivery_id
+        time.sleep(.25)
+    raise TimeoutError("HTTP recovery vote never reached beta's durable queue")
+
+
 def check_recovery(pending):
+    if not pending:
+        raise AssertionError("HTTP recovery requires a nonempty queue")
     # An in-flight file can be renamed to a sequenced file during recovery.
     # Track each prior delivery ID across both names in its backend directory.
     deadline = time.monotonic() + 60
@@ -275,6 +326,8 @@ def network(suite, method):
         config["ProxyBroadcast"] = dict(Enabled=True, Scope=dict(Mode="ALL_EXCEPT", Servers=["neoforge"]))
     write(data / "bungeeconfig.yml", config)
     private = method == "HTTP"
+    outgoing = data / "http/outgoing-v1"
+    recovery = None
     launches = {}
     completed = []
     if method == "PLUGINMESSAGING":
@@ -288,7 +341,11 @@ def network(suite, method):
         if method == "SOCKETS":
             wait_for_sockets(ports, listening=False)
         with ExitStack() as stack:
-            pending = list((data / "http/outgoing-v1").glob("*/*.json")) if private and index == 2 else []
+            pending = []
+            if private and index == 2:
+                if not recovery or queued_vote(outgoing / "beta", recovery[0]) != recovery[1]:
+                    raise AssertionError("Pending HTTP vote did not survive proxy shutdown")
+                pending = list(outgoing.glob("*/*.json"))
             proxy = stack.enter_context(server(folder, cmd, "Listening on",
                                                "end" if bungee else "shutdown",
                                                private, recovering=bool(pending)))
@@ -333,8 +390,13 @@ def network(suite, method):
             proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
             proxy.expect("Usage: vote <player> <site>")
             if index == 2:
-                if pending:
+                if private:
                     check_recovery(pending)
+                    if not backends[1].recovery_seen:
+                        backends[1].expect(RECOVERY_WIRE)
+                    for backend in backends:
+                        verify(backend, 1, RECOVERY_PLAYER)
+                    print("Recovered HTTP vote on beta", recovery[0], recovery[1])
                 for backend in backends:
                     verify(backend, 1)
                 if neo:
@@ -350,6 +412,8 @@ def network(suite, method):
                 proc.expect(f"CI-Reward-{PLAYER}-{site}")
                 neo_receipt(mod_data, vote_id, index)
                 completed.append(vote_id)
+            if private and index == 1:
+                recovery = queue_recovery_vote(proxy, backends, outgoing / "beta")
             if index == 2 and method == "PLUGINMESSAGING":
                 # Send a vote to an online player, then confirm the same account
                 # and balance from the destination after a real proxy transfer.
