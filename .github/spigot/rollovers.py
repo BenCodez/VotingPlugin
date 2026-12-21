@@ -125,6 +125,10 @@ def run(server, configure, verify, suite, coordinated=False):
             logs = {p: p.stat().st_size for p in (f / "console.log" for f in folders)}
             position(clock, month, day, 59, 45)
             for backend in backends:
+                # Shared totals may already be zero while a second local scheduler
+                # is still waiting to clear them. DAY is always processed last.
+                if not coordinated:
+                    backend.expect("Finished processing DAY changes", timeout=150)
                 backend.expect("CI-periods " + PLAYER + " 0 ", "vote total " + PLAYER, timeout=150)
             totals(backends, verify, count, reset)
             vote(proxy, backends, "SecondSite" if count % 2 else "FirstSite")
