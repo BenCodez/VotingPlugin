@@ -55,7 +55,7 @@ def database(name):
                 Password="root", MaxConnections=5, DbType="MYSQL")
 
 
-def install_backend(folder, kind, port, version):
+def install_backend(folder, kind, port, version, *, online=False):
     if os.environ.get("MINECRAFT_EULA_ACCEPTED") != "true":
         raise RuntimeError("Minecraft EULA acceptance required")
     neo = kind == "neoforge"
@@ -63,7 +63,7 @@ def install_backend(folder, kind, port, version):
     data.mkdir(parents=True)
     (folder / "eula.txt").write_text("eula=true\n")
     (folder / "server.properties").write_text(
-        f"server-ip={HOST}\nserver-port={port}\nonline-mode=false\n"
+        f"server-ip={HOST}\nserver-port={port}\nonline-mode={str(online).lower()}\n"
         "enforce-secure-profile=false\nview-distance=3\nsimulation-distance=3\n"
         "generate-structures=false\nspawn-protection=0\n")
     if neo:
@@ -85,7 +85,7 @@ def install_backend(folder, kind, port, version):
     return data, command
 
 
-def install_proxy(folder, bungee, names):
+def install_proxy(folder, bungee, names, *, online=False):
     data = folder / "plugins" / ("VotingPlugin" if bungee else "votingplugin")
     data.mkdir(parents=True)
     shutil.copy(PLUGIN, folder / "plugins")
@@ -94,7 +94,7 @@ def install_proxy(folder, bungee, names):
         jar = download("https://ci.md-5.net/job/BungeeCord/lastSuccessfulBuild/artifact/"
                        "bootstrap/target/BungeeCord.jar", ROOT / "bungee.jar")
         write(folder / "config.yml", {
-            "online_mode": False, "ip_forward": True,
+            "online_mode": online, "ip_forward": True,
             "listeners": [{"host": HOST + ":25565", "priorities": list(names),
                            "forced_hosts": {}, "query_enabled": False}],
             "servers": {n: {"address": addr, "restricted": False, "motd": n}
@@ -105,7 +105,7 @@ def install_proxy(folder, bungee, names):
                           "v1.1/MySQLDriver-1.1.jar", ROOT / "MySQLDriver.jar", DRIVER)
         shutil.copy(driver, folder / "plugins")
         (folder / "velocity.toml").write_text(
-            'config-version = "2.7"\nbind = "127.0.0.1:25565"\nonline-mode = false\n'
+            f'config-version = "2.7"\nbind = "127.0.0.1:25565"\nonline-mode = {str(online).lower()}\n'
             'force-key-authentication = false\nplayer-info-forwarding-mode = "NONE"\n'
             '[servers]\n' + ''.join(f'{n} = "{addr}"\n' for n, addr in addresses.items())
             + 'try = ["alpha"]\n[forced-hosts]\n'

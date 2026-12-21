@@ -19,6 +19,7 @@ from contextlib import ExitStack, closing, contextmanager
 import yaml
 
 import features
+import identity
 import rollovers
 
 from platforms import HOST, ROOT, database, download, install_backend, install_proxy, write
@@ -132,8 +133,8 @@ def server(folder, command, ready=r"Done \(", stop="stop", private=False, recove
             raise
 
 
-def configure(data, db=None, proxy=None, *, automatic=True):
-    config = dict(DataStorage="MYSQL" if db else "SQLITE", OnlineMode=False,
+def configure(data, db=None, proxy=None, *, automatic=True, online=False):
+    config = dict(DataStorage="MYSQL" if db else "SQLITE", OnlineMode=online,
                   AllowUnjoined=True, CountFakeVotes=True, PointsOnVote=3,
                   AddTotals=True, AddTotalsOffline=True, DisableUpdateChecking=True,
                   DebugLevel="EXTRA" if proxy else "NONE",
@@ -487,6 +488,8 @@ def main(suite):
         for enabled in (False, True):
             stages[f"Calendar GlobalData={enabled}"] = (
                 lambda enabled=enabled: rollovers.run(server, configure, verify, suite, enabled))
+    if suite in ("standalone", "velocity", "bungee"):
+        stages["OnlineMode off and on"] = lambda: identity.run(suite, server, configure, verify, PLAYER)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     failed = []
     for name, run in stages.items():
