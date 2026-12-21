@@ -70,6 +70,10 @@ jobs:
       - name: Start disposable services
         run: |
           sudo systemctl start mysql
+          if [[ "${{ matrix.suite }}" != neoforge ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y libfaketime
+          fi
           if [[ "${{ matrix.suite }}" == velocity || "${{ matrix.suite }}" == bungee ]]; then
             docker run -d --name redis -p 127.0.0.1:6379:6379 redis:7-alpine
           fi

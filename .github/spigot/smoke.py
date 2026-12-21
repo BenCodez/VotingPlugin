@@ -19,6 +19,7 @@ from contextlib import ExitStack, closing, contextmanager
 import yaml
 
 import features
+import rollovers
 
 from platforms import HOST, ROOT, database, download, install_backend, install_proxy, write
 
@@ -475,6 +476,12 @@ def main(suite):
             stages["Upgrade " + storage] = lambda storage=storage: features.upgrade(server, configure, verify, storage)
     elif suite == "neoforge":
         stages["Concurrent VotifierPlus"] = lambda: features.network_votes(server, configure, verify, True)
+    if suite == "standalone":
+        stages["Calendar boundaries"] = lambda: rollovers.run(server, configure, verify, suite)
+    elif suite in ("velocity", "bungee"):
+        for enabled in (False, True):
+            stages[f"Calendar GlobalData={enabled}"] = (
+                lambda enabled=enabled: rollovers.run(server, configure, verify, suite, enabled))
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     failed = []
     for name, run in stages.items():
