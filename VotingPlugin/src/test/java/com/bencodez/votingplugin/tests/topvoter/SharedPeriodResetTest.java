@@ -1,0 +1,66 @@
+package com.bencodez.votingplugin.tests.topvoter;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import com.bencodez.advancedcore.api.time.TimeChangeTransition;
+import com.bencodez.advancedcore.api.user.userstorage.mysql.MySQL;
+import com.bencodez.votingplugin.topvoter.TopVoter;
+
+class SharedPeriodResetTest {
+	@Test
+	void nonTransactionalStorageFailsBeforeClaimAndRetryKeepsLocalReceipt(@TempDir Path folder) throws Exception {
+		Class<?> type = Class.forName("com.bencodez.votingplugin.topvoter.SharedPeriodReset");
+		Constructor<?> constructor = type.getDeclaredConstructor();
+		constructor.setAccessible(true);
+		Method apply = type.getDeclaredMethod("apply", MySQL.class, Path.class, TopVoter.class,
+				TimeChangeTransition.class);
+		Method completed = type.getDeclaredMethod("completedLocally", Path.class, TopVoter.class,
+				TimeChangeTransition.class);
+		apply.setAccessible(true);
+		completed.setAccessible(true);
+
+		TimeChangeTransition transition = mock(TimeChangeTransition.class);
+		TimeChangeTransition.Lease lease = mock(TimeChangeTransition.Lease.class);
+		when(transition.getId()).thenReturn("first");
+		when(transition.retain()).thenReturn(lease);
+		MySQL table = mock(MySQL.class, RETURNS_DEEP_STUBS);
+		Connection connection = mock(Connection.class);
+		when(table.getMysql().getConnectionManager().getConnection()).thenReturn(connection);
+		when(table.getTableName()).thenReturn("VotingPlugin_Users");
+		when(connection.createStatement()).thenReturn(mock(Statement.class));
+		PreparedStatement engine = mock(PreparedStatement.class);
+		ResultSet rows = mock(ResultSet.class);
+		when(connection.prepareStatement(startsWith("SELECT e.TRANSACTIONS"))).thenReturn(engine);
+		when(engine.executeQuery()).thenReturn(rows);
+		when(rows.next()).thenReturn(true, false);
+		when(rows.getString(1)).thenReturn("NO");
+
+		Object original = constructor.newInstance();
+		InvocationTargetException failure = assertThrows(InvocationTargetException.class,
+				() -> apply.invoke(original, table, folder, TopVoter.Weekly, transition));
+		assertInstanceOf(SQLException.class, failure.getCause().getCause());
+		verify(lease).fail(any(SQLException.class));
+		verify(connection, never()).setAutoCommit(false);
+		verify(connection, never()).commit();
+
+		Object restarted = constructor.newInstance();
+		assertEquals(true, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
+		assertEquals(false, completed.invoke(constructor.newInstance(), folder.resolve("beta"), TopVoter.Weekly, transition));
+		when(transition.getId()).thenReturn("next");
+		assertEquals(false, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
+	}
+}

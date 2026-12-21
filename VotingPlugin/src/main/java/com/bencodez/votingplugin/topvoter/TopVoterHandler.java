@@ -48,6 +48,7 @@ public class TopVoterHandler implements Listener {
 
 	private VotingPluginMain plugin;
 	private final TopVoterLoader loader;
+	private final SharedPeriodReset sharedReset = new SharedPeriodReset();
 
 	/**
 	 * Constructs a new top voter handler.
@@ -179,6 +180,7 @@ public class TopVoterHandler implements Listener {
 			return;
 		}
 		synchronized (VotingPluginMain.plugin) {
+			if (resumeReset(TopVoter.Daily, event.getTransition())) return;
 			long startTime = System.currentTimeMillis();
 			if (plugin.getConfigFile().isStoreTopVotersDaily()) {
 				plugin.getLogger().info("Saving TopVoters Daily");
@@ -285,6 +287,7 @@ public class TopVoterHandler implements Listener {
 		}
 		long startTime = System.currentTimeMillis();
 		synchronized (VotingPluginMain.plugin) {
+			if (resumeReset(TopVoter.Monthly, event.getTransition())) return;
 			plugin.getLogger().info("Saving TopVoters Monthly");
 			storeTopVoters(TopVoter.Monthly);
 			if (!bungeeHandleResets()) {
@@ -431,6 +434,7 @@ public class TopVoterHandler implements Listener {
 		}
 		long startTime = System.currentTimeMillis();
 		synchronized (VotingPluginMain.plugin) {
+			if (resumeReset(TopVoter.Weekly, event.getTransition())) return;
 			if (plugin.getConfigFile().isStoreTopVotersWeekly()) {
 				plugin.getLogger().info("Saving TopVoters Weekly");
 				storeTopVoters(TopVoter.Weekly);
@@ -542,6 +546,15 @@ public class TopVoterHandler implements Listener {
 				&& plugin.getBungeeSettings().isUseBungeecoord() && !bungeeHandleResets();
 	}
 
+	private boolean resumeReset(TopVoter period, TimeChangeTransition transition) {
+		if (!sharedLocalReset(transition)
+				|| !sharedReset.completedLocally(plugin.getDataFolder().toPath(), period, transition)) return false;
+		plugin.getLogger().info("Resuming shared reset without replaying local rewards: " + period);
+		resetPeriod(period, transition);
+		plugin.getMysql().clearCacheBasic();
+		return true;
+	}
+
 	private void archiveUnlessShared(TopVoter period, TimeChangeTransition transition) {
 		if (!sharedLocalReset(transition)) {
 			plugin.getUserManager().copyColumnData(period.getColumnName(), period.getLastColumnName());
@@ -550,7 +563,7 @@ public class TopVoterHandler implements Listener {
 
 	private void resetPeriod(TopVoter period, TimeChangeTransition transition) {
 		if (sharedLocalReset(transition)) {
-			SharedPeriodReset.apply(plugin.getMysql(), period, transition);
+			sharedReset.apply(plugin.getMysql(), plugin.getDataFolder().toPath(), period, transition);
 		} else {
 			resetTotals(period);
 		}

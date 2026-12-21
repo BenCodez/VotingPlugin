@@ -1,9 +1,17 @@
 package com.bencodez.votingplugin.topvoter;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.EnumMap;
 
 import com.bencodez.advancedcore.api.time.TimeChangeTransition;
 import com.bencodez.advancedcore.api.user.userstorage.mysql.MySQL;
@@ -11,19 +19,63 @@ import com.bencodez.simpleapi.sql.mysql.DbType;
 
 /** Local schedulers sharing one users table must archive and reset a period only once. */
 final class SharedPeriodReset {
-	private SharedPeriodReset() {
+	// One bounded receipt per local scheduler and period, never shared across servers.
+	// Access is serialized by the same plugin monitor as the top voter handlers.
+	private final EnumMap<TopVoter, String> completed = new EnumMap<>(TopVoter.class);
+
+	private static Path receipt(Path folder, TopVoter period) {
+		return folder.resolve("rollover-" + period.name() + ".completed");
 	}
 
-	static void apply(MySQL table, TopVoter period, TimeChangeTransition transition) {
+	boolean completedLocally(Path folder, TopVoter period, TimeChangeTransition transition) {
+		if (transition.getId().equals(completed.get(period))) return true;
+		try {
+			return transition.getId().equals(Files.readString(receipt(folder, period)));
+		} catch (NoSuchFileException firstRun) {
+			return false;
+		} catch (IOException failure) {
+			transition.retain().fail(failure);
+			throw new IllegalStateException("Cannot read local rollover receipt", failure);
+		}
+	}
+
+	private void recordLocalPass(Path folder, TopVoter period, String id) throws IOException {
+		completed.put(period, id);
+		Path temporary = Files.createTempFile(folder, "rollover-", ".tmp");
+		try {
+			Files.writeString(temporary, id, StandardOpenOption.WRITE, StandardOpenOption.SYNC);
+			Files.move(temporary, receipt(folder, period), StandardCopyOption.ATOMIC_MOVE,
+					StandardCopyOption.REPLACE_EXISTING);
+		} finally {
+			Files.deleteIfExists(temporary);
+		}
+	}
+
+	void apply(MySQL table, Path folder, TopVoter period, TimeChangeTransition transition) {
 		TimeChangeTransition.Lease lease = transition.retain();
 		try {
+			// A failed SQL reset must not replay this server's streaks and awards.
+			recordLocalPass(folder, period, transition.getId());
 			reset(table, period, transition.getPeriodKey());
-		} catch (SQLException | RuntimeException failure) {
-			// Bukkit can swallow listener exceptions. Keep the durable transition pending.
+		} catch (IOException | SQLException | RuntimeException failure) {
 			lease.fail(failure);
 			throw new IllegalStateException("Shared vote reset failed for " + period, failure);
 		}
 		lease.complete();
+	}
+
+	private static void requireTransactional(Connection connection, String name) throws SQLException {
+		String query = "SELECT e.TRANSACTIONS FROM information_schema.TABLES t "
+				+ "JOIN information_schema.ENGINES e ON t.ENGINE = e.ENGINE "
+				+ "WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = ?";
+		try (PreparedStatement check = connection.prepareStatement(query)) {
+			check.setString(1, name);
+			try (ResultSet rows = check.executeQuery()) {
+				if (!rows.next() || !"YES".equalsIgnoreCase(rows.getString(1)) || rows.next()) {
+					throw new SQLException("Shared vote resets require transactional storage for " + name);
+				}
+			}
+		}
 	}
 
 	private static void reset(MySQL table, TopVoter period, String key) throws SQLException {
@@ -36,6 +88,10 @@ final class SharedPeriodReset {
 				schema.executeUpdate("CREATE TABLE IF NOT EXISTS " + markers
 						+ " (scope_id VARCHAR(128) PRIMARY KEY, period_key VARCHAR(32) NOT NULL)"
 						+ (postgres ? "" : " ENGINE=InnoDB"));
+			}
+			if (!postgres) {
+				requireTransactional(connection, table.getTableName());
+				requireTransactional(connection, "VotingPlugin_PeriodResets");
 			}
 			connection.setAutoCommit(false);
 			try {
