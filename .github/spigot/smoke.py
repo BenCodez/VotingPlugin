@@ -324,6 +324,9 @@ def network(suite, method):
                   SpigotServers=sockets, Redis=dict(Host=HOST, Port=6379),
                   HTTP=dict(Host=HOST, Port=1297, PublicEndpoint="https://127.0.0.1:1297/"),
                   MQTT=dict(ClientID="proxy", BrokerURL="tcp://127.0.0.1:1883"))
+    if method == "MYSQL":
+        # Fresh MySQL authentication after a service restart on this disposable loopback DB.
+        db["PublicKeyRetrieval"] = True
     if bungee:
         config["WaitUntilVoteDelay"] = {"FirstSite": dict(ServiceSite="FirstSite", VoteDelay=24)}
     if neo:
