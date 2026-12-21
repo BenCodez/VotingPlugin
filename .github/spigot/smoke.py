@@ -380,6 +380,7 @@ def main(suite):
         methods = {"velocity": ["REDIS", "MYSQL", "MQTT", "SOCKETS", "HTTP", "PLUGINMESSAGING"],
                    "bungee": ["REDIS"], "neoforge": ["SOCKETS"]}[suite]
         stages = {m: lambda m=m: network(suite, m) for m in methods}
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     failed = []
     for name, run in stages.items():
         started = time.monotonic()
@@ -393,9 +394,10 @@ def main(suite):
             print("::endgroup::")
         result = "FAIL" if name in failed else "PASS"
         print(name, result)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+        if summary_path:
             elapsed = round(time.monotonic() - started)
-            print(f"- {suite} / {name} — **{result}** ({elapsed}s)", file=summary)
+            with open(summary_path, "a", encoding="utf-8") as summary:
+                print(f"- {suite} / {name} — **{result}** ({elapsed}s)", file=summary)
     if failed:
         raise SystemExit(f"Failed stages: {failed}")
 
