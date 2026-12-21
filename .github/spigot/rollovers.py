@@ -97,7 +97,7 @@ def run(server, configure, verify, suite, coordinated=False):
             folders.append(folder)
         for index, name in enumerate(NAMES if network else NAMES[:1]):
             folder = root / name
-            data, cmd = install_backend(folder, "paper", 25566 + index, "1.21.8" if network else "26.4.1")
+            data, cmd = install_backend(folder, "paper", 25566 + index, "26.4.1")
             settings = dict(UseBungeecord=True, BungeeMethod="REDIS", Server=name, BungeeDebug=True,
                             Redis=dict(Host=HOST, Port=6379), GlobalData=sync) if network else None
             configure(data, db, settings)
