@@ -904,9 +904,6 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 		
 		voteMilestonesManager = new VoteMilestonesManager(this);
 		
-		voteStreakHandler = new VoteStreakHandler(this);
-		voteStreakHandler.reload();
-
 		registerCommands();
 		registerEvents();
 		refreshPlaceholderPlayerPresence();
@@ -2180,6 +2177,9 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 
 		votingPluginUserManager = new UserManager(this);
 		votingPluginUserManager.addCachingKeys();
+		// Configured streaks register user keys. AdvancedCore builds the SQL schema before onPostLoad.
+		voteStreakHandler = new VoteStreakHandler(this);
+		voteStreakHandler.reload();
 
 		updateAdvancedCoreHook();
 
