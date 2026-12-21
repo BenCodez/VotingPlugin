@@ -132,7 +132,7 @@ def server(folder, command, ready=r"Done \(", stop="stop", private=False, recove
             raise
 
 
-def configure(data, db=None, proxy=None):
+def configure(data, db=None, proxy=None, *, automatic=True):
     config = dict(DataStorage="MYSQL" if db else "SQLITE", OnlineMode=False,
                   AllowUnjoined=True, CountFakeVotes=True, PointsOnVote=3,
                   AddTotals=True, AddTotalsOffline=True, DisableUpdateChecking=True,
@@ -140,6 +140,8 @@ def configure(data, db=None, proxy=None):
                   Format={"Commands": {"Vote": {
                       "Total": ["CI-total %player% %AllTimeTotal%"],
                       "Points": "CI-points %Player% %Points%"}}})
+    if not automatic:
+        config["AutomaticTimeChanges"] = dict(Day=False, Week=False, Month=False)
     if proxy and proxy["Server"] == "neoforge":
         # Keep the fixture inside NeoForge's supported replay subset.
         config.update(CloseInventoryOnVote=False, UseVoteStreaks=False,
@@ -325,6 +327,9 @@ def network(suite, method):
                   SpigotServers=sockets, Redis=dict(Host=HOST, Port=6379),
                   HTTP=dict(Host=HOST, Port=1297, PublicEndpoint="https://127.0.0.1:1297/"),
                   MQTT=dict(ClientID="proxy", BrokerURL="tcp://127.0.0.1:1883"))
+    # The dedicated calendar networks exercise scheduled resets. Keep initial
+    # empty-calendar transitions out of transport outage and shutdown checks.
+    config["AutomaticTimeChanges"] = dict(Day=False, Week=False, Month=False)
     if method == "MYSQL":
         # Fresh MySQL authentication after a service restart on this disposable loopback DB.
         db["PublicKeyRetrieval"] = True
@@ -378,7 +383,7 @@ def network(suite, method):
                         proxy.send("votingpluginproxy httpcode " + name)
                         code = proxy.expect(r"(\S{60,})$").group(1)
                         settings["HTTP"] = dict(ConnectionCode=code)
-                    configure(backend, None if neo else db, settings)
+                    configure(backend, None if neo else db, settings, automatic=is_mod)
                     launches[name] = backend, launch
                 backend, launch = launches[name]
                 ready = "VotingPlugin NeoForge started.*proxy delivery active" if is_mod else r"Done \("
