@@ -420,9 +420,11 @@ def network(suite, method):
                         (backend / "origin.pub").write_bytes(verifier)
                         settings.update(BungeeServer=dict(Name="proxy1"), ProxyVerificationKeyFile="origin.pub")
                         shutil.copy(data / "secretkey.key", backend)
-                    # MySQL transports need DB credentials even with SQLite user storage.
-                    configure(backend, None if neo else db, settings, automatic=is_mod)
-                    if signed and method == "MYSQL":
+                    # Paper's MySQL messenger uses the active user storage pool.
+                    # NeoForge keeps SQLite receipts and opens a separate broker connection.
+                    mysql_users = not neo or (signed and method == "MYSQL" and not is_mod)
+                    configure(backend, db if mysql_users else None, settings, automatic=is_mod)
+                    if signed and method == "MYSQL" and is_mod:
                         path = backend / "Config.yml"
                         write(path, dict(yaml.safe_load(path.read_text()), Database=db))
                     if not is_mod:
