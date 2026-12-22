@@ -6,7 +6,9 @@ import static org.mockito.Mockito.*;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -22,7 +24,7 @@ import com.bencodez.votingplugin.topvoter.TopVoter;
 
 class SharedPeriodResetTest {
 	@Test
-	void nonTransactionalStorageFailsBeforeClaimAndRetryKeepsLocalReceipt(@TempDir Path folder) throws Exception {
+	void unconfirmedConversionFailsBeforeClaimAndRetryReusesLocalReceipt(@TempDir Path folder) throws Exception {
 		Class<?> type = Class.forName("com.bencodez.votingplugin.topvoter.SharedPeriodReset");
 		Constructor<?> constructor = type.getDeclaredConstructor();
 		constructor.setAccessible(true);
@@ -41,25 +43,43 @@ class SharedPeriodResetTest {
 		Connection connection = mock(Connection.class);
 		when(table.getMysql().getConnectionManager().getConnection()).thenReturn(connection);
 		when(table.getTableName()).thenReturn("VotingPlugin_Users");
-		when(connection.createStatement()).thenReturn(mock(Statement.class));
+		Statement schema = mock(Statement.class);
+		when(connection.createStatement()).thenReturn(schema);
+		when(table.qi("VotingPlugin_Users")).thenReturn("`VotingPlugin_Users`");
 		PreparedStatement engine = mock(PreparedStatement.class);
 		ResultSet rows = mock(ResultSet.class);
 		when(connection.prepareStatement(startsWith("SELECT e.TRANSACTIONS"))).thenReturn(engine);
 		when(engine.executeQuery()).thenReturn(rows);
-		when(rows.next()).thenReturn(true, false);
+		when(rows.next()).thenReturn(true, false, true, false, true, false, true, false);
 		when(rows.getString(1)).thenReturn("NO");
+		when(rows.getString(2)).thenReturn("MyISAM");
 
 		Object original = constructor.newInstance();
 		InvocationTargetException failure = assertThrows(InvocationTargetException.class,
 				() -> apply.invoke(original, table, folder, TopVoter.Weekly, transition));
 		assertInstanceOf(SQLException.class, failure.getCause().getCause());
 		verify(lease).fail(any(SQLException.class));
+		verify(schema).executeUpdate("ALTER TABLE `VotingPlugin_Users` ENGINE=InnoDB");
 		verify(connection, never()).setAutoCommit(false);
 		verify(connection, never()).commit();
 
 		Object restarted = constructor.newInstance();
 		assertEquals(true, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
 		assertEquals(false, completed.invoke(constructor.newInstance(), folder.resolve("beta"), TopVoter.Weekly, transition));
+		Path receipt = folder.resolve("rollover-Weekly.completed");
+		Files.setLastModifiedTime(receipt, FileTime.fromMillis(1000000000000L));
+		FileTime before = Files.getLastModifiedTime(receipt);
+		assertThrows(InvocationTargetException.class,
+				() -> apply.invoke(restarted, table, folder, TopVoter.Weekly, transition));
+		assertEquals(before, Files.getLastModifiedTime(receipt));
+		verify(schema, times(2)).executeUpdate("ALTER TABLE `VotingPlugin_Users` ENGINE=InnoDB");
+		verify(connection, never()).setAutoCommit(false);
+		// A memory-only completion must still become durable before retrying SQL.
+		Files.delete(receipt);
+		assertEquals(true, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
+		assertThrows(InvocationTargetException.class,
+				() -> apply.invoke(restarted, table, folder, TopVoter.Weekly, transition));
+		assertEquals("first", Files.readString(receipt));
 		when(transition.getId()).thenReturn("next");
 		assertEquals(false, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
 	}

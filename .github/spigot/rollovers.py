@@ -153,11 +153,22 @@ def run(server, configure, verify, suite, coordinated=False):
         time.sleep(125)
         vote(proxy, backends, "FirstSite")
         totals(backends, verify, 1, "1 1 1")
+        # Exercise a populated legacy table on Velocity. Bungee keeps the ordinary InnoDB path.
+        legacy = suite == "velocity" and not coordinated
+        if legacy:
+            schema = db["Database"]
+            engine = ("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                      f"AND TABLE_NAME='{TABLE}'")
+            sql(schema, f"ALTER TABLE {TABLE} ENGINE=MyISAM")
+            if sql(schema, engine) != ["MyISAM"]:
+                raise AssertionError("Legacy users table fixture was not created")
         for count, (month, day, expected, reset, after) in enumerate(cases, 1):
             logs = {p: p.stat().st_size for p in (f / "console.log" for f in folders)}
             position(clock, month, day, 59, 45)
             if delayed:
                 staggered_reset(proxy, backends, verify, delayed, db["Database"], month, day)
+                if legacy and sql(schema, engine) != ["InnoDB"]:
+                    raise AssertionError("Rollover did not upgrade the legacy users table")
                 check_events(logs, expected, coordinated)
                 continue
             for backend in backends:

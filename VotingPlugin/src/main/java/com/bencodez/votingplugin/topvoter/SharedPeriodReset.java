@@ -30,17 +30,25 @@ final class SharedPeriodReset {
 	boolean completedLocally(Path folder, TopVoter period, TimeChangeTransition transition) {
 		if (transition.getId().equals(completed.get(period))) return true;
 		try {
-			return transition.getId().equals(Files.readString(receipt(folder, period)));
-		} catch (NoSuchFileException firstRun) {
-			return false;
+			return hasReceipt(folder, period, transition.getId());
 		} catch (IOException failure) {
 			transition.retain().fail(failure);
 			throw new IllegalStateException("Cannot read local rollover receipt", failure);
 		}
 	}
 
+	private static boolean hasReceipt(Path folder, TopVoter period, String id) throws IOException {
+		try {
+			return id.equals(Files.readString(receipt(folder, period)));
+		} catch (NoSuchFileException firstRun) {
+			return false;
+		}
+	}
+
 	private void recordLocalPass(Path folder, TopVoter period, String id) throws IOException {
 		completed.put(period, id);
+		// A prior write can fail after the in-memory pass. Only the disk receipt permits skipping it.
+		if (hasReceipt(folder, period, id)) return;
 		Path temporary = Files.createTempFile(folder, "rollover-", ".tmp");
 		try {
 			Files.writeString(temporary, id, StandardOpenOption.WRITE, StandardOpenOption.SYNC);
@@ -64,18 +72,32 @@ final class SharedPeriodReset {
 		lease.complete();
 	}
 
-	private static void requireTransactional(Connection connection, String name) throws SQLException {
-		String query = "SELECT e.TRANSACTIONS FROM information_schema.TABLES t "
+	private static boolean transactional(Connection connection, String name) throws SQLException {
+		String query = "SELECT e.TRANSACTIONS, t.ENGINE FROM information_schema.TABLES t "
 				+ "JOIN information_schema.ENGINES e ON t.ENGINE = e.ENGINE "
 				+ "WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = ?";
 		try (PreparedStatement check = connection.prepareStatement(query)) {
 			check.setString(1, name);
 			try (ResultSet rows = check.executeQuery()) {
-				if (!rows.next() || !"YES".equalsIgnoreCase(rows.getString(1)) || rows.next()) {
+				if (!rows.next()) throw new SQLException("Missing storage metadata for " + name);
+				boolean supported = "YES".equalsIgnoreCase(rows.getString(1));
+				boolean legacy = "MyISAM".equalsIgnoreCase(rows.getString(2));
+				if (rows.next() || (!supported && !legacy)) {
 					throw new SQLException("Shared vote resets require transactional storage for " + name);
 				}
+				return supported;
 			}
 		}
+	}
+
+	private static void ensureTransactional(Connection connection, MySQL table, String name) throws SQLException {
+		if (transactional(connection, name)) return;
+		// Convert legacy MyISAM in place before claiming a period. Never drop or recreate user data.
+		try (Statement migration = connection.createStatement()) {
+			migration.executeUpdate("ALTER TABLE " + table.qi(name) + " ENGINE=InnoDB");
+		}
+		// MySQL can substitute engines. Never claim a reset until the conversion is confirmed.
+		if (!transactional(connection, name)) throw new SQLException("InnoDB conversion failed for " + name);
 	}
 
 	private static void reset(MySQL table, TopVoter period, String key) throws SQLException {
@@ -90,8 +112,8 @@ final class SharedPeriodReset {
 						+ (postgres ? "" : " ENGINE=InnoDB"));
 			}
 			if (!postgres) {
-				requireTransactional(connection, table.getTableName());
-				requireTransactional(connection, "VotingPlugin_PeriodResets");
+				ensureTransactional(connection, table, table.getTableName());
+				ensureTransactional(connection, table, "VotingPlugin_PeriodResets");
 			}
 			connection.setAutoCommit(false);
 			try {
