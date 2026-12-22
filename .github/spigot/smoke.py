@@ -320,35 +320,6 @@ def wait_for_sockets(ports, *, listening):
         time.sleep(1)
 
 
-def mysql_diagnostics(folder):
-    # Only emit counts and fixed categories. Queue payloads and exception messages are private.
-    query = ("SELECT COUNT(*), COALESCE(SUM(source='proxy'),0) FROM VotingPlugin_message_queue "
-             "WHERE destination='neoforge'")
-    counts = subprocess.run(["mysql", "-uroot", "-N", "vpmysql", "-e", query], capture_output=True,
-                            env=dict(os.environ, MYSQL_PWD="root"), timeout=10, text=True)
-    if counts.returncode == 0:
-        print("NeoForge queue total, from proxy", *map(int, counts.stdout.split()))
-    log = (folder / "console.log").read_text(errors="replace")
-    for marker in ("MySQL transport unavailable", "MySQL polling failed", "Retained invalid MySQL",
-                   "MySQL proxy publication failed", "VotingPlugin-NeoForge-MySQL", "ServiceConfigurationError"):
-        print(marker, log.count(marker))
-    # The connection worker retries without exposing driver exceptions. Inspect only
-    # its exception types and stack locations, never messages or recording contents.
-    jfr = os.path.join(os.environ["JAVA_HOME_21_X64"], "bin", "jfr")
-    report = subprocess.run([jfr, "print", "--events", "jdk.JavaExceptionThrow,jdk.JavaErrorThrow",
-                             "--stack-depth", "12", "queue.jfr"], cwd=folder, capture_output=True,
-                            text=True, errors="replace", timeout=60)
-    seen = set()
-    for event in re.split(r"jdk.Java(?:Exception|Error)Throw \{", report.stdout):
-        if "VotingPlugin-NeoForge-MySQL" not in event:
-            continue
-        kind = re.search(r"thrownClass = ([\w.$]+)", event)
-        frames = re.findall(r"^    ([\w.$]+)\(.*?\) line: (\d+)$", event, re.M)
-        if kind and len(seen) < 20:
-            seen.add((kind[1], tuple(frames[:6])))
-    print("MySQL worker exception locations", sorted(seen))
-
-
 def signing_keys(data):
     private = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER"])
     public = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
@@ -454,8 +425,6 @@ def network(suite, method):
                     mysql_users = not neo or (signed and method == "MYSQL" and not is_mod)
                     configure(backend, db if mysql_users else None, settings, automatic=is_mod)
                     if signed and method == "MYSQL" and is_mod:
-                        launch.insert(1, "-XX:StartFlightRecording=filename=queue.jfr,dumponexit=true,"
-                                         "maxsize=32m,jdk.JavaExceptionThrow#enabled=true,jdk.JavaErrorThrow#enabled=true")
                         path = backend / "Config.yml"
                         write(path, dict(yaml.safe_load(path.read_text()), Database=db))
                     if not is_mod:
@@ -591,11 +560,6 @@ def main(suite):
             run()
         except Exception:
             traceback.print_exc()
-            if suite == "neo-brokers" and name == "MYSQL":
-                try:
-                    mysql_diagnostics(ROOT / name / "neoforge")
-                except Exception as error:
-                    print("Queue diagnostics unavailable", type(error).__name__)
             failed.append(name)
         finally:
             print("::endgroup::")
