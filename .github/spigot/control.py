@@ -125,7 +125,10 @@ class Control:
         self.api("nodes", deny=(401, 403))
         if first:
             code = self.data / "web-setup-code.txt"
-            session = self.api("auth/setup", dict(setupCode=code.read_text().strip(), password=self.password))
+            setup = dict(setupCode=code.read_text().strip(), password=self.password)
+            session = self.api("auth/setup", setup)
+            assert self.api("auth/setup")["required"] is False
+            self.api("auth/setup", setup, deny=(409,))
         else:
             session = self.api("auth/login", dict(password=self.password))
         self.csrf = session["csrfToken"]
@@ -498,6 +501,7 @@ def external(server, configure, verify, install_backend):
     (data / "control").mkdir()
     key = data / "control/control-credential.txt"
     with external_process(peer, True):
+        peer.api("auth/login", dict(password=secrets.token_hex(20)), deny=(401,))
         credential = peer.api("enrollments", dict(nodeId="remote"))["credential"]
         key.write_text(credential)
         peer.logout()
@@ -529,3 +533,65 @@ def external(server, configure, verify, install_backend):
             assert not peer.api("enrollments")["nodeIds"]
             verify(console, 2, "RemoteVoter")
             peer.logout()
+
+
+def host_failures(server, configure, verify, install_backend):
+    """Exercise failures on a disposable server without changing global release metadata."""
+    folder = ROOT / "control-unavailable"
+    data, cmd = install_backend(folder, "paper", 25566, "1.21.8")
+    peer = Control(data, provision=True)
+    peer.hosted.update(JarFile="private/peer.jar", DataDirectory="private/state", StartupTimeoutSeconds=10)
+    peer.jar = data / peer.hosted["JarFile"]
+    peer.data = data / peer.hosted["DataDirectory"]
+    peer.jar.parent.mkdir()
+    log = folder / "console.log"
+
+    def reject(player, reason):
+        configure(data)
+        path = data / "Config.yml"
+        config = yaml.safe_load(path.read_text())
+        config["Control"] = {"Hosted": peer.hosted}
+        write(path, config)
+        with server(folder, cmd, private=True) as console:
+            wait("host failure " + player, lambda: reason in log.read_text(errors="replace"))
+            console.send(f"adminvote vote {player} FirstSite")
+            verify(console, 1, player)
+            assert "WebUI is available" not in log.read_text(errors="replace")
+
+    peer.hosted.update(AutoDownload=False)
+    reject("MissingJar", "does not match its pin")
+    assert not peer.jar.exists()
+    peer.jar.write_bytes(b"damaged")
+    reject("BrokenJar", "does not match its pin")
+    assert peer.jar.read_bytes() == b"damaged"
+    peer.jar.unlink()
+    peer.hosted.update(AutoDownload=True, Sha256="0" * 64)
+    reject("BadDigest", "failed SHA-256 verification")
+    assert not peer.jar.exists() and not list(peer.jar.parent.glob("*.staged-*"))
+    shutil.copyfile(download(URL, ROOT / "control.jar", SHA), peer.jar)
+    peer.hosted.update(AutoDownload=False, Sha256=SHA)
+    with socket.socket() as occupied:
+        occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        occupied.bind((LOCAL, PORT))
+        occupied.listen()
+        reject("BusyPort", "Control could not be provisioned or started")
+    configure(data)
+    backend(data, "local", peer.hosted)
+    with server(folder, cmd, private=True) as console:
+        peer.login(True)
+        peer.nodes({"local": data})
+        launch = peer.api("health")["launchId"]
+        for player in ("MissingJar", "BrokenJar", "BadDigest", "BusyPort"):
+            verify(console, 1, player)
+        for _ in range(20):
+            session = peer.api("nodes")["items"][0]["sessionId"]
+            console.send("adminvote reload")
+            console.expect("VotingPlugin v.+ reloaded!")
+            wait("connector after reload", lambda: any(n["online"] and n["sessionId"] != session
+                 for n in peer.api("nodes")["items"]))
+        assert peer.api("health")["launchId"] == launch
+        assert peer.inspect("local", "overview")["pluginVersion"]
+        assert log.read_text(errors="replace").count("WebUI is available") == 1
+        peer.logout()
+        console.simulate_outage()
+    wait("hosted child exit after parent crash", closed, 45)

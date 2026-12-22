@@ -515,6 +515,7 @@ def main(suite):
     elif suite == "neoforge":
         stages["Concurrent VotifierPlus"] = lambda: features.network_votes(server, configure, verify, True)
         stages["External Control"] = lambda: control.external(server, configure, verify, install_backend)
+        stages["Control startup failures"] = lambda: control.host_failures(server, configure, verify, install_backend)
     if suite == "standalone":
         stages["Calendar boundaries"] = lambda: rollovers.run(server, configure, verify, suite)
     elif suite in ("velocity", "bungee"):
