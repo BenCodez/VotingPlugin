@@ -109,7 +109,7 @@ jobs:
         if: matrix.suite == 'neoforge' && (github.event.pull_request.number == 1803 || hashFiles('VotingPlugin/src/main/java/com/bencodez/votingplugin/neoforge/NeoForgeProxyBrokerService.java') != '')
         env:
           MINECRAFT_EULA_ACCEPTED: 'true'
-          TRANSPORT_REV: 6c193ea9624089868921054088e8700c431be12f
+          TRANSPORT_REV: af4b4503fe2165d0ff06ed1046b435a3777bbb33
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/brokers"
