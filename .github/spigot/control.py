@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -535,6 +536,22 @@ def external(server, configure, verify, install_backend):
             peer.logout()
 
 
+def hosted_child(parent, jar):
+    # Linux CI only. A pidfd stays bound to this process even if its PID is reused.
+    children = subprocess.check_output(["ps", "--ppid", str(parent), "-o", "pid="], text=True)
+    matches = []
+    for pid in children.split():
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except FileNotFoundError:
+            continue  # An unrelated short-lived child exited after ps ran.
+        if args[1:3] == [b"-jar", os.fsencode(jar.resolve())]:
+            matches.append(int(pid))
+    if len(matches) != 1:
+        raise AssertionError(f"Expected one Control child, found {len(matches)}")
+    return os.pidfd_open(matches[0])
+
+
 def host_failures(server, configure, verify, install_backend):
     """Exercise failures on a disposable server without changing global release metadata."""
     folder = ROOT / "control-unavailable"
@@ -593,5 +610,14 @@ def host_failures(server, configure, verify, install_backend):
         assert peer.inspect("local", "overview")["pluginVersion"]
         assert log.read_text(errors="replace").count("WebUI is available") == 1
         peer.logout()
-        console.simulate_outage()
-    wait("hosted child exit after parent crash", closed, 45)
+        child = hosted_child(console.process.pid, peer.jar)
+        try:
+            exited = select.poll()
+            exited.register(child, select.POLLIN)
+            assert not exited.poll(0)
+            console.simulate_outage()
+            if not any(flags & select.POLLIN for _, flags in exited.poll(45000)):
+                raise TimeoutError("Hosted Control process survived parent crash")
+        finally:
+            os.close(child)
+    wait("hosted listener shutdown after parent crash", closed, 10)
