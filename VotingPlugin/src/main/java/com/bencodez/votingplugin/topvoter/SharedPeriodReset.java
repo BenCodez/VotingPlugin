@@ -12,6 +12,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
 
 import com.bencodez.advancedcore.api.time.TimeChangeTransition;
 import com.bencodez.advancedcore.api.user.userstorage.mysql.MySQL;
@@ -59,16 +62,50 @@ final class SharedPeriodReset {
 		}
 	}
 
-	enum Pass { LOCAL, OWNER, FOLLOWER, SKIP }
+	static final class Pass {
+		static final Pass LOCAL = new Pass();
+		static final Pass SKIP = new Pass();
+		int minimum = 1;
+		final Map<UUID, Integer> totals = new HashMap<>();
 
-	Pass begin(MySQL table, Path folder, TopVoter period, TimeChangeTransition transition) {
+		@Override
+		public String toString() {
+			return this == SKIP ? "SKIP" : this == LOCAL ? "LOCAL" : "SHARED";
+		}
+	}
+
+	static final class Options {
+		String datedColumn;
+		boolean highest;
+		boolean streaks;
+		int minimum = 1;
+	}
+
+	private static boolean claim(Connection connection, String markers, boolean postgres,
+			String scope, String key) throws SQLException {
+		String insert = "INSERT INTO " + markers + " (scope_id, period_key) VALUES (?, '')"
+				+ (postgres ? " ON CONFLICT DO NOTHING" : " ON DUPLICATE KEY UPDATE scope_id = scope_id");
+		try (PreparedStatement seed = connection.prepareStatement(insert)) {
+			seed.setString(1, scope);
+			seed.executeUpdate();
+		}
+		try (PreparedStatement update = connection.prepareStatement("UPDATE " + markers
+				+ " SET period_key = ? WHERE scope_id = ? AND period_key < ?")) {
+			update.setString(1, key);
+			update.setString(2, scope);
+			update.setString(3, key);
+			return update.executeUpdate() == 1;
+		}
+	}
+
+	Pass begin(MySQL table, Path folder, TopVoter period, TimeChangeTransition transition, Options options) {
 		if (completedLocally(folder, period, transition)) {
 			finish(folder, period, transition);
 			return Pass.SKIP;
 		}
 		TimeChangeTransition.Lease lease = transition.retain();
 		try {
-			Pass pass = reset(table, period, transition.getPeriodKey());
+			Pass pass = reset(table, period, transition.getPeriodKey(), options);
 			lease.complete();
 			return pass;
 		} catch (SQLException | RuntimeException failure) {
@@ -116,7 +153,7 @@ final class SharedPeriodReset {
 		if (!transactional(connection, name)) throw new SQLException("InnoDB conversion failed for " + name);
 	}
 
-	private static Pass reset(MySQL table, TopVoter period, String key) throws SQLException {
+	private static Pass reset(MySQL table, TopVoter period, String key, Options options) throws SQLException {
 		String markers = table.qi("VotingPlugin_PeriodResets");
 		boolean postgres = table.getDbType() == DbType.POSTGRESQL;
 		try (Connection connection = table.getMysql().getConnectionManager().getConnection()) {
@@ -133,38 +170,85 @@ final class SharedPeriodReset {
 			}
 			connection.setAutoCommit(false);
 			try {
-				Pass pass;
 				String scope = table.getTableName() + "/" + period.name();
-				String insert = "INSERT INTO " + markers + " (scope_id, period_key) VALUES (?, '')"
-						+ (postgres ? " ON CONFLICT DO NOTHING" : " ON DUPLICATE KEY UPDATE scope_id = scope_id");
-				try (PreparedStatement seed = connection.prepareStatement(insert)) {
-					seed.setString(1, scope);
-					seed.executeUpdate();
+				String users = table.qi(table.getTableName());
+				String previous = table.qi(period.getLastColumnName());
+				if (claim(connection, markers, postgres, scope, key)) {
+					String current = table.qi(period.getColumnName());
+					try (Statement reset = connection.createStatement()) {
+						reset.executeUpdate("UPDATE " + users + " SET " + previous + " = " + current + ", " + current + " = 0");
+					}
 				}
-				// AdvancedCore supplies sortable YYYY-MM-DD, YYYY-Www and YYYY-MM keys.
-				// A delayed retry of an older transition must not move the marker back.
-				try (PreparedStatement claim = connection.prepareStatement("UPDATE " + markers
-						+ " SET period_key = ? WHERE scope_id = ? AND period_key < ?")) {
-					claim.setString(1, key);
-					claim.setString(2, scope);
-					claim.setString(3, key);
-					if (claim.executeUpdate() == 1) {
-						pass = Pass.OWNER;
-						String current = table.qi(period.getColumnName());
-						String previous = table.qi(period.getLastColumnName());
-						try (Statement reset = connection.createStatement()) {
-							reset.executeUpdate("UPDATE " + table.qi(table.getTableName())
-									+ " SET " + previous + " = " + current + ", " + current + " = 0");
+				// Also lock on a no-op claim, including PostgreSQL ON CONFLICT DO NOTHING.
+				try (PreparedStatement current = connection.prepareStatement(
+						"SELECT period_key FROM " + markers + " WHERE scope_id = ? FOR UPDATE")) {
+					current.setString(1, scope);
+					try (ResultSet row = current.executeQuery()) {
+						if (!row.next()) throw new SQLException("Missing period marker");
+						if (!key.equals(row.getString(1))) {
+							connection.rollback();
+							return Pass.SKIP;
 						}
-					} else {
-						// The locked marker tells us whether Last* still belongs to this transition.
-						try (PreparedStatement current = connection.prepareStatement(
-								"SELECT period_key FROM " + markers + " WHERE scope_id = ?")) {
-							current.setString(1, scope);
-							try (ResultSet row = current.executeQuery()) {
-								if (!row.next()) throw new SQLException("Missing period marker");
-								pass = key.equals(row.getString(1)) ? Pass.FOLLOWER : Pass.SKIP;
-							}
+					}
+				}
+				String total = options.datedColumn == null ? previous : table.qi(options.datedColumn);
+				// A backend with a feature disabled must not consume that feature's claim.
+				if (options.highest && claim(connection, markers, postgres, scope + "/highest", key)) {
+					String highest = table.qi("Highest" + period.name() + "Total");
+					try (Statement update = connection.createStatement()) {
+						update.executeUpdate("UPDATE " + users + " SET " + highest + " = " + total
+								+ " WHERE " + total + " > COALESCE(" + highest + ", 0)");
+					}
+				}
+				Pass pass = new Pass();
+				boolean advance = period != TopVoter.Daily && options.streaks
+						&& claim(connection, markers, postgres, scope + "/streak", key);
+				if (advance) {
+					String rule = "INSERT INTO " + markers + " (scope_id, period_key) VALUES (?, ?)"
+							+ (postgres ? " ON CONFLICT (scope_id) DO UPDATE SET period_key = EXCLUDED.period_key"
+									: " ON DUPLICATE KEY UPDATE period_key = ?");
+					try (PreparedStatement save = connection.prepareStatement(rule)) {
+						save.setString(1, scope + "/minimum");
+						save.setString(2, Integer.toString(options.minimum));
+						if (!postgres) save.setString(3, Integer.toString(options.minimum));
+						save.executeUpdate();
+					}
+					pass.minimum = options.minimum;
+					String prefix = period == TopVoter.Monthly ? "Month" : "Week";
+					String streak = table.qi(prefix + "VoteStreak");
+					String best = table.qi("Best" + prefix + "VoteStreak");
+					try (PreparedStatement update = connection.prepareStatement("UPDATE " + users
+							+ " SET " + streak + " = CASE WHEN COALESCE(" + total + ", 0) = 0 THEN 0"
+							+ " WHEN " + total + " >= ? THEN COALESCE(" + streak + ", 0) + 1 ELSE " + streak + " END")) {
+						update.setInt(1, options.minimum);
+						update.executeUpdate();
+					}
+					try (Statement update = connection.createStatement()) {
+						update.executeUpdate("UPDATE " + users + " SET " + best + " = " + streak
+								+ " WHERE " + streak + " > COALESCE(" + best + ", 0)");
+					}
+				} else if (period != TopVoter.Daily && options.streaks) {
+					// A local reward may be stricter but cannot reward a streak that never advanced.
+					try (PreparedStatement read = connection.prepareStatement(
+							"SELECT period_key FROM " + markers + " WHERE scope_id = ?")) {
+						read.setString(1, scope + "/minimum");
+						try (ResultSet rule = read.executeQuery()) {
+							if (!rule.next()) throw new SQLException("Missing streak threshold");
+							pass.minimum = Math.max(options.minimum, rule.getInt(1));
+						}
+					}
+				}
+				// Copy the accepted period while the marker is locked. Never re-read Last* during awards.
+				try (Statement read = connection.createStatement();
+						ResultSet rows = read.executeQuery("SELECT " + table.qi("UUID") + ", " + total
+								+ " FROM " + users + " WHERE " + total + " > 0")) {
+					while (rows.next()) {
+						String id = rows.getString(1);
+						if (id == null) continue;
+						try {
+							pass.totals.put(UUID.fromString(id), rows.getInt(2));
+						} catch (IllegalArgumentException invalidPlayer) {
+							// Non-player rows cannot receive a player award.
 						}
 					}
 				}

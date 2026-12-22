@@ -131,6 +131,10 @@ def run(server, configure, verify, suite, coordinated=False):
                             Redis=dict(Host=HOST, Port=6379), GlobalData=sync) if network else None
             configure(data, db, settings)
             config = yaml.safe_load((data / "Config.yml").read_text())
+            if delayed:
+                # Only beta maintains highest totals. Both backends must share a single streak increment.
+                config.update(UseHighestTotals=name == "beta", UseVoteStreaks=True,
+                              UseMonthDateTotalsAsPrimaryTotal=False)
             config["Format"]["Commands"]["Vote"]["Total"].append(
                 "CI-periods %player% %DailyTotal% %WeeklyTotal% %MonthlyTotal%")
             write(data / "Config.yml", config)
@@ -176,6 +180,11 @@ def run(server, configure, verify, suite, coordinated=False):
                     archive = yaml.safe_load(max(files, key=lambda f: f.stat().st_mtime_ns).read_text())
                     if f"1: {PLAYER}: 1" not in archive["Monthly"]:
                         raise AssertionError(f"Wrong monthly award snapshot on {name}: {archive['Monthly']}")
+                maintenance = sql(db["Database"], f"SELECT HighestDailyTotal, HighestWeeklyTotal, "
+                                  f"HighestMonthlyTotal, WeekVoteStreak, MonthVoteStreak FROM {TABLE} "
+                                  f"WHERE PlayerName='{PLAYER}'")
+                if maintenance != ["1\t1\t1\t1\t1"]:
+                    raise AssertionError(f"Shared period maintenance mismatch: {maintenance}")
                 if legacy and sql(schema, engine) != ["InnoDB"]:
                     raise AssertionError("Rollover did not upgrade the legacy users table")
                 check_events(logs, expected, coordinated)

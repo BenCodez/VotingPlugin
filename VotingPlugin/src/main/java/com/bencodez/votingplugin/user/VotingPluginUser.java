@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 30202)
+Total output lines: 3373
+
 package com.bencodez.votingplugin.user;
 
 import java.text.SimpleDateFormat;
@@ -1544,29 +1547,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 *
 	 * @param claimed true if claimed
 	 */
-	public void setClaimedNameMCLikeReward(boolean claimed) {
-		// A completed NameMC reward must be durably persisted before clearing
-		// its recovery marker; never leave this as an ordinary queued write.
-		getUserData().setBoolean("NameMCLikeRewardClaimed", claimed, false);
-	}
-
-	/** Whether the NameMC grant may have started but is not yet confirmed. */
-	public boolean isNameMCLikeRewardPending() {
-		return getUserData().getBoolean("NameMCLikeRewardPending");
-	}
-
-	/** Persist/clear the NameMC replay fence on the user-data worker. */
-	public void setNameMCLikeRewardPending(boolean pending) {
-		getUserData().setBoolean("NameMCLikeRewardPending", pending, false);
-	}
-
-	/**
-	 * Gets the highest monthly total votes.
-	 *
-	 * @return the highest monthly total votes
-	 */
-	public int getHighestMonthlyTotal() {
-		return getData().getInt("HighestMonthlyTotal");
+	public void setClaimedNameMCLikeRewa…202 tokens truncated…MonthlyTotal");
 	}
 
 	/**
@@ -2046,6 +2027,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param path  the path to the reward configuration
 	 */
 	public void giveDailyTopVoterAward(int place, String path) {
+		giveDailyTopVoterAward(place, path, null);
+	}
+
+	public void giveDailyTopVoterAward(int place, String path, Integer archivedVotes) {
 		SpecialRewardType type = SpecialRewardType.TOPVOTER;
 		type.setType("Daily");
 		type.setAmount(1);
@@ -2057,7 +2042,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		}
 		new RewardBuilder(plugin.getSpecialRewardsConfig().getData(),
 				plugin.getSpecialRewardsConfig().getDailyAwardRewardsPath(path)).withPlaceHolder("place", "" + place)
-				.withPlaceHolder("topvoter", "Daily").withPlaceHolder("votes", "" + getTotal(TopVoter.Daily))
+				.withPlaceHolder("topvoter", "Daily").withPlaceHolder("votes", "" + (archivedVotes == null ? getTotal(TopVoter.Daily) : archivedVotes))
 				.setOnline(isOnline()).send(this);
 	}
 
@@ -2068,6 +2053,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param path  the path to the reward configuration
 	 */
 	public void giveMonthlyTopVoterAward(int place, String path) {
+		giveMonthlyTopVoterAward(place, path, null);
+	}
+
+	public void giveMonthlyTopVoterAward(int place, String path, Integer archivedVotes) {
 		SpecialRewardType type = SpecialRewardType.TOPVOTER;
 		type.setType("Monthly");
 		type.setAmount(1);
@@ -2079,7 +2068,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		}
 		new RewardBuilder(plugin.getSpecialRewardsConfig().getData(),
 				plugin.getSpecialRewardsConfig().getMonthlyAwardRewardsPath(path)).withPlaceHolder("place", "" + place)
-				.withPlaceHolder("topvoter", "Monthly").withPlaceHolder("votes", "" + getTotal(TopVoter.Monthly))
+				.withPlaceHolder("topvoter", "Monthly").withPlaceHolder("votes", "" + (archivedVotes == null ? getTotal(TopVoter.Monthly) : archivedVotes))
 				.setOnline(isOnline()).send(this);
 	}
 
@@ -2090,6 +2079,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param path  the path to the reward configuration
 	 */
 	public void giveWeeklyTopVoterAward(int place, String path) {
+		giveWeeklyTopVoterAward(place, path, null);
+	}
+
+	public void giveWeeklyTopVoterAward(int place, String path, Integer archivedVotes) {
 		SpecialRewardType type = SpecialRewardType.TOPVOTER;
 		type.setType("Weekly");
 		type.setAmount(1);
@@ -2101,7 +2094,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		}
 		new RewardBuilder(plugin.getSpecialRewardsConfig().getData(),
 				plugin.getSpecialRewardsConfig().getWeeklyAwardRewardsPath(path)).withPlaceHolder("place", "" + place)
-				.withPlaceHolder("topvoter", "Weekly").withPlaceHolder("votes", "" + getTotal(TopVoter.Weekly))
+				.withPlaceHolder("topvoter", "Weekly").withPlaceHolder("votes", "" + (archivedVotes == null ? getTotal(TopVoter.Weekly) : archivedVotes))
 				.setOnline(isOnline()).send(this);
 	}
 

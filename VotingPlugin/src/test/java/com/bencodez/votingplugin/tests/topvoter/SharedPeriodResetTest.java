@@ -28,8 +28,9 @@ class SharedPeriodResetTest {
 		Class<?> type = Class.forName("com.bencodez.votingplugin.topvoter.SharedPeriodReset");
 		Constructor<?> constructor = type.getDeclaredConstructor();
 		constructor.setAccessible(true);
+		Class<?> options = Class.forName(type.getName() + "$Options");
 		Method apply = type.getDeclaredMethod("begin", MySQL.class, Path.class, TopVoter.class,
-				TimeChangeTransition.class);
+				TimeChangeTransition.class, options);
 		Method completed = type.getDeclaredMethod("completedLocally", Path.class, TopVoter.class,
 				TimeChangeTransition.class);
 		apply.setAccessible(true);
@@ -56,7 +57,7 @@ class SharedPeriodResetTest {
 
 		Object original = constructor.newInstance();
 		InvocationTargetException failure = assertThrows(InvocationTargetException.class,
-				() -> apply.invoke(original, table, folder, TopVoter.Weekly, transition));
+				() -> apply.invoke(original, table, folder, TopVoter.Weekly, transition, null));
 		assertInstanceOf(SQLException.class, failure.getCause().getCause());
 		verify(lease).fail(any(SQLException.class));
 		verify(schema).executeUpdate("ALTER TABLE `VotingPlugin_Users` ENGINE=InnoDB");
@@ -73,14 +74,14 @@ class SharedPeriodResetTest {
 		Path receipt = folder.resolve("rollover-Weekly.completed");
 		Files.setLastModifiedTime(receipt, FileTime.fromMillis(1000000000000L));
 		FileTime before = Files.getLastModifiedTime(receipt);
-		assertEquals("SKIP", apply.invoke(restarted, table, folder, TopVoter.Weekly, transition).toString());
+		assertEquals("SKIP", apply.invoke(restarted, table, folder, TopVoter.Weekly, transition, null).toString());
 		assertEquals(before, Files.getLastModifiedTime(receipt));
 		verify(schema).executeUpdate("ALTER TABLE `VotingPlugin_Users` ENGINE=InnoDB");
 		verify(connection, never()).setAutoCommit(false);
 		// A memory-only completion must still become durable before retrying SQL.
 		Files.delete(receipt);
 		assertEquals(true, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
-		assertEquals("SKIP", apply.invoke(restarted, table, folder, TopVoter.Weekly, transition).toString());
+		assertEquals("SKIP", apply.invoke(restarted, table, folder, TopVoter.Weekly, transition, null).toString());
 		assertEquals("first", Files.readString(receipt));
 		when(transition.getId()).thenReturn("next");
 		assertEquals(false, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
