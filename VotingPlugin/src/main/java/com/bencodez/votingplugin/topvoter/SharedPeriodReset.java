@@ -59,15 +59,31 @@ final class SharedPeriodReset {
 		}
 	}
 
-	void apply(MySQL table, Path folder, TopVoter period, TimeChangeTransition transition) {
+	enum Pass { LOCAL, OWNER, FOLLOWER, SKIP }
+
+	Pass begin(MySQL table, Path folder, TopVoter period, TimeChangeTransition transition) {
+		if (completedLocally(folder, period, transition)) {
+			finish(folder, period, transition);
+			return Pass.SKIP;
+		}
 		TimeChangeTransition.Lease lease = transition.retain();
 		try {
-			// A failed SQL reset must not replay this server's streaks and awards.
-			recordLocalPass(folder, period, transition.getId());
-			reset(table, period, transition.getPeriodKey());
-		} catch (IOException | SQLException | RuntimeException failure) {
+			Pass pass = reset(table, period, transition.getPeriodKey());
+			lease.complete();
+			return pass;
+		} catch (SQLException | RuntimeException failure) {
 			lease.fail(failure);
 			throw new IllegalStateException("Shared vote reset failed for " + period, failure);
+		}
+	}
+
+	void finish(Path folder, TopVoter period, TimeChangeTransition transition) {
+		TimeChangeTransition.Lease lease = transition.retain();
+		try {
+			recordLocalPass(folder, period, transition.getId());
+		} catch (IOException | RuntimeException failure) {
+			lease.fail(failure);
+			throw new IllegalStateException("Cannot record shared vote awards for " + period, failure);
 		}
 		lease.complete();
 	}
@@ -100,7 +116,7 @@ final class SharedPeriodReset {
 		if (!transactional(connection, name)) throw new SQLException("InnoDB conversion failed for " + name);
 	}
 
-	private static void reset(MySQL table, TopVoter period, String key) throws SQLException {
+	private static Pass reset(MySQL table, TopVoter period, String key) throws SQLException {
 		String markers = table.qi("VotingPlugin_PeriodResets");
 		boolean postgres = table.getDbType() == DbType.POSTGRESQL;
 		try (Connection connection = table.getMysql().getConnectionManager().getConnection()) {
@@ -117,6 +133,7 @@ final class SharedPeriodReset {
 			}
 			connection.setAutoCommit(false);
 			try {
+				Pass pass;
 				String scope = table.getTableName() + "/" + period.name();
 				String insert = "INSERT INTO " + markers + " (scope_id, period_key) VALUES (?, '')"
 						+ (postgres ? " ON CONFLICT DO NOTHING" : " ON DUPLICATE KEY UPDATE scope_id = scope_id");
@@ -132,15 +149,27 @@ final class SharedPeriodReset {
 					claim.setString(2, scope);
 					claim.setString(3, key);
 					if (claim.executeUpdate() == 1) {
+						pass = Pass.OWNER;
 						String current = table.qi(period.getColumnName());
 						String previous = table.qi(period.getLastColumnName());
 						try (Statement reset = connection.createStatement()) {
 							reset.executeUpdate("UPDATE " + table.qi(table.getTableName())
 									+ " SET " + previous + " = " + current + ", " + current + " = 0");
 						}
+					} else {
+						// The locked marker tells us whether Last* still belongs to this transition.
+						try (PreparedStatement current = connection.prepareStatement(
+								"SELECT period_key FROM " + markers + " WHERE scope_id = ?")) {
+							current.setString(1, scope);
+							try (ResultSet row = current.executeQuery()) {
+								if (!row.next()) throw new SQLException("Missing period marker");
+								pass = key.equals(row.getString(1)) ? Pass.FOLLOWER : Pass.SKIP;
+							}
+						}
 					}
 				}
 				connection.commit();
+				return pass;
 			} catch (SQLException | RuntimeException failure) {
 				try {
 					connection.rollback();

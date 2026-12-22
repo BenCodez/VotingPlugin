@@ -167,6 +167,15 @@ def run(server, configure, verify, suite, coordinated=False):
             position(clock, month, day, 59, 45)
             if delayed:
                 staggered_reset(proxy, backends, verify, delayed, db["Database"], month, day)
+                # The late backend sees two current votes, but must rank the single archived vote.
+                for name in NAMES:
+                    directory = root / name / "plugins/VotingPlugin/TopVoter/Monthly"
+                    files = list(directory.glob("*.yml"))
+                    if not files:
+                        raise AssertionError(f"No monthly archive on {name}")
+                    archive = yaml.safe_load(max(files, key=lambda f: f.stat().st_mtime_ns).read_text())
+                    if f"1: {PLAYER}: 1" not in archive["Monthly"]:
+                        raise AssertionError(f"Wrong monthly award snapshot on {name}: {archive['Monthly']}")
                 if legacy and sql(schema, engine) != ["InnoDB"]:
                     raise AssertionError("Rollover did not upgrade the legacy users table")
                 check_events(logs, expected, coordinated)

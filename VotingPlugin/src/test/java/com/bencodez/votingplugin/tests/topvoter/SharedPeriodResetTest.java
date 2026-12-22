@@ -28,7 +28,7 @@ class SharedPeriodResetTest {
 		Class<?> type = Class.forName("com.bencodez.votingplugin.topvoter.SharedPeriodReset");
 		Constructor<?> constructor = type.getDeclaredConstructor();
 		constructor.setAccessible(true);
-		Method apply = type.getDeclaredMethod("apply", MySQL.class, Path.class, TopVoter.class,
+		Method apply = type.getDeclaredMethod("begin", MySQL.class, Path.class, TopVoter.class,
 				TimeChangeTransition.class);
 		Method completed = type.getDeclaredMethod("completedLocally", Path.class, TopVoter.class,
 				TimeChangeTransition.class);
@@ -50,7 +50,7 @@ class SharedPeriodResetTest {
 		ResultSet rows = mock(ResultSet.class);
 		when(connection.prepareStatement(startsWith("SELECT e.TRANSACTIONS"))).thenReturn(engine);
 		when(engine.executeQuery()).thenReturn(rows);
-		when(rows.next()).thenReturn(true, false, true, false, true, false, true, false);
+		when(rows.next()).thenReturn(true, false, true, false);
 		when(rows.getString(1)).thenReturn("NO");
 		when(rows.getString(2)).thenReturn("MyISAM");
 
@@ -63,22 +63,24 @@ class SharedPeriodResetTest {
 		verify(connection, never()).setAutoCommit(false);
 		verify(connection, never()).commit();
 
+		assertEquals(false, completed.invoke(original, folder, TopVoter.Weekly, transition));
+		Method finish = type.getDeclaredMethod("finish", Path.class, TopVoter.class, TimeChangeTransition.class);
+		finish.setAccessible(true);
+		finish.invoke(original, folder, TopVoter.Weekly, transition);
 		Object restarted = constructor.newInstance();
 		assertEquals(true, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
 		assertEquals(false, completed.invoke(constructor.newInstance(), folder.resolve("beta"), TopVoter.Weekly, transition));
 		Path receipt = folder.resolve("rollover-Weekly.completed");
 		Files.setLastModifiedTime(receipt, FileTime.fromMillis(1000000000000L));
 		FileTime before = Files.getLastModifiedTime(receipt);
-		assertThrows(InvocationTargetException.class,
-				() -> apply.invoke(restarted, table, folder, TopVoter.Weekly, transition));
+		assertEquals("SKIP", apply.invoke(restarted, table, folder, TopVoter.Weekly, transition).toString());
 		assertEquals(before, Files.getLastModifiedTime(receipt));
-		verify(schema, times(2)).executeUpdate("ALTER TABLE `VotingPlugin_Users` ENGINE=InnoDB");
+		verify(schema).executeUpdate("ALTER TABLE `VotingPlugin_Users` ENGINE=InnoDB");
 		verify(connection, never()).setAutoCommit(false);
 		// A memory-only completion must still become durable before retrying SQL.
 		Files.delete(receipt);
 		assertEquals(true, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
-		assertThrows(InvocationTargetException.class,
-				() -> apply.invoke(restarted, table, folder, TopVoter.Weekly, transition));
+		assertEquals("SKIP", apply.invoke(restarted, table, folder, TopVoter.Weekly, transition).toString());
 		assertEquals("first", Files.readString(receipt));
 		when(transition.getId()).thenReturn("next");
 		assertEquals(false, completed.invoke(restarted, folder, TopVoter.Weekly, transition));
