@@ -624,7 +624,7 @@ public class TopVoterHandler implements Listener {
 			Thread.currentThread().interrupt();
 			throw new IllegalStateException("Archived board interrupted", failure);
 		}
-		return sortByValues(board, false);
+		return rankedBoard(board, plugin.getConfigFile().getMaxiumNumberOfTopVotersToLoad());
 	}
 
 	private void archiveUnlessShared(TopVoter period, TimeChangeTransition transition) {
@@ -986,17 +986,7 @@ public class TopVoterHandler implements Listener {
 
 		int limitSize = plugin.getConfigFile().getMaxiumNumberOfTopVotersToLoad();
 		for (Entry<TopVoter, LinkedHashMap<TopVoterPlayer, Integer>> entry : tempTopVoter.entrySet()) {
-			LinkedHashMap<TopVoterPlayer, Integer> map = entry.getValue();
-			map = sortByValues(map, false);
-			if (limitSize > 0) {
-				ArrayList<TopVoterPlayer> listKeys = new ArrayList<>(map.keySet());
-				if (listKeys.size() > limitSize) {
-					for (int i = listKeys.size() - 1; i >= 0 && i >= limitSize; i--) {
-						map.remove(listKeys.get(i));
-					}
-				}
-
-			}
+			LinkedHashMap<TopVoterPlayer, Integer> map = rankedBoard(entry.getValue(), limitSize);
 			tempTopVoter.put(entry.getKey(), map);
 			plugin.setTopVoter(tempTopVoter);
 			plugin.debug(entry.getKey().getName() + " TopVoter loaded, number of players " + map.size());
@@ -1004,5 +994,15 @@ public class TopVoterHandler implements Listener {
 		}
 
 		plugin.debug("Updated TopVoter");
+	}
+
+	private static LinkedHashMap<TopVoterPlayer, Integer> rankedBoard(
+			LinkedHashMap<TopVoterPlayer, Integer> board, int limit) {
+		LinkedHashMap<TopVoterPlayer, Integer> sorted = TopVoterRanking.sortByValues(board, false);
+		if (limit > 0 && sorted.size() > limit) {
+			ArrayList<TopVoterPlayer> keys = new ArrayList<>(sorted.keySet());
+			for (int i = limit; i < keys.size(); i++) sorted.remove(keys.get(i));
+		}
+		return sorted;
 	}
 }

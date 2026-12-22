@@ -14,6 +14,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.LinkedHashMap;
+import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -21,8 +23,24 @@ import org.junit.jupiter.api.io.TempDir;
 import com.bencodez.advancedcore.api.time.TimeChangeTransition;
 import com.bencodez.advancedcore.api.user.userstorage.mysql.MySQL;
 import com.bencodez.votingplugin.topvoter.TopVoter;
+import com.bencodez.votingplugin.topvoter.TopVoterHandler;
+import com.bencodez.votingplugin.topvoter.TopVoterPlayer;
 
 class SharedPeriodResetTest {
+	@Test
+	void archivedAwardsUseTheSameRankingLimitAsLiveBoards() throws Exception {
+		Method rank = TopVoterHandler.class.getDeclaredMethod("rankedBoard", LinkedHashMap.class, int.class);
+		rank.setAccessible(true);
+		LinkedHashMap<TopVoterPlayer, Integer> board = new LinkedHashMap<>();
+		board.put(new TopVoterPlayer(UUID.randomUUID(), "Second", 1L), 2);
+		TopVoterPlayer winner = new TopVoterPlayer(UUID.randomUUID(), "First", 2L);
+		board.put(winner, 3);
+		board.put(new TopVoterPlayer(UUID.randomUUID(), "Third", 3L), 1);
+		assertEquals(java.util.Collections.singletonMap(winner, 3), rank.invoke(null, board, 1));
+		assertEquals(3, ((LinkedHashMap<?, ?>) rank.invoke(null, board, 0)).size());
+	}
+
+
 	@Test
 	void unconfirmedConversionFailsBeforeClaimAndRetryReusesLocalReceipt(@TempDir Path folder) throws Exception {
 		Class<?> type = Class.forName("com.bencodez.votingplugin.topvoter.SharedPeriodReset");
