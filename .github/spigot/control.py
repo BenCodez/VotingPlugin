@@ -250,7 +250,7 @@ def network(control, data, launches, index, method):
         targets = [name for name in paths if name != "proxy1"]
         read = control.read(targets, "VoteSites.yml")
         assert all("FirstSite" in content(read, name) for name in targets)
-        if method == "REDIS":
+        if method == "REDIS" and len(targets) == 2:
             sync(control, launches)
         elif len(targets) == 2:
             control.preview(["beta"], quick("sync-vote-sites", sourceContent=content(read, "alpha")))
