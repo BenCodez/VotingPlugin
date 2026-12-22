@@ -438,7 +438,7 @@ def network(suite, method):
                             write(path, sites)
                     launches[name] = backend, launch
                 backend, launch = launches[name]
-                ready = "VotingPlugin NeoForge started.*proxy delivery active" if is_mod else r"Done \("
+                ready = "VotingPlugin NeoForge started.*proxy (?:delivery active|transport initialized)" if is_mod else r"Done \("
                 proc = stack.enter_context(server(target, launch, ready, private=True))
                 if is_mod:
                     mod_data = backend
