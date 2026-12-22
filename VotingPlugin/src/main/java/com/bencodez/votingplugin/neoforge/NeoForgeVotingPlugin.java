@@ -31,7 +31,8 @@ public final class NeoForgeVotingPlugin {
         try {
             runtime = NeoForgeRuntime.start(FMLPaths.CONFIGDIR.get().resolve("votingplugin"), serverFromEvent(ignored));
             LOGGER.info("VotingPlugin NeoForge started; reward replay active"
-                    + (runtime.proxyTransport().isPresent() ? "; proxy transport initialized" : ""));
+                    + (runtime.proxySocket().isPresent() ? "; proxy delivery active"
+                            : runtime.proxyTransport().isPresent() ? "; proxy transport initialized" : ""));
         } catch (IOException failure) {
             throw new IllegalStateException("VotingPlugin NeoForge startup failed", failure);
         }
