@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 30202)
-Total output lines: 3373
-
 package com.bencodez.votingplugin.user;
 
 import java.text.SimpleDateFormat;
@@ -1547,7 +1544,29 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 *
 	 * @param claimed true if claimed
 	 */
-	public void setClaimedNameMCLikeRewa…202 tokens truncated…MonthlyTotal");
+	public void setClaimedNameMCLikeReward(boolean claimed) {
+		// A completed NameMC reward must be durably persisted before clearing
+		// its recovery marker; never leave this as an ordinary queued write.
+		getUserData().setBoolean("NameMCLikeRewardClaimed", claimed, false);
+	}
+
+	/** Whether the NameMC grant may have started but is not yet confirmed. */
+	public boolean isNameMCLikeRewardPending() {
+		return getUserData().getBoolean("NameMCLikeRewardPending");
+	}
+
+	/** Persist/clear the NameMC replay fence on the user-data worker. */
+	public void setNameMCLikeRewardPending(boolean pending) {
+		getUserData().setBoolean("NameMCLikeRewardPending", pending, false);
+	}
+
+	/**
+	 * Gets the highest monthly total votes.
+	 *
+	 * @return the highest monthly total votes
+	 */
+	public int getHighestMonthlyTotal() {
+		return getData().getInt("HighestMonthlyTotal");
 	}
 
 	/**
