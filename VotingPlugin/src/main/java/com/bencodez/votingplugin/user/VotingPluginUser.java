@@ -223,6 +223,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		SharedMysqlPointMutator sharedPoints = new SharedMysqlPointMutator(plugin);
 		boolean mysqlPoints = sharedPoints.usesMysqlPointMutations();
 		int limit = plugin.getConfigFile().getLimitVotePoints();
+		if (!mysqlPoints && points != 0 && limit > 0) {
+			addCappedLocalVotePoints(points, limit);
+			return;
+		}
 		if (mysqlPoints && points != 0 && limit > 0) {
 			// Keep the receive hook semantics of addPoints(int, boolean), while
 			// accepting the addition and upper bound as one persistence task.
@@ -248,6 +252,20 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 				setPoints(limit);
 			}
 		}
+	}
+
+	// A cache read after setPoints can still see the old balance. Never publish
+	// the uncapped value while waiting for that write to become visible.
+	private synchronized void addCappedLocalVotePoints(int points, int limit) {
+		PlayerReceivePointsEvent event = new PlayerReceivePointsEvent(this, points);
+		Bukkit.getPluginManager().callEvent(event);
+		int balance = getPoints();
+		if (event.isCancelled()) {
+			if (balance > limit) setPoints(limit);
+			return;
+		}
+		long total = (long) balance + event.getPoints();
+		setPoints((int) Math.max(Integer.MIN_VALUE, Math.min(total, limit)), false);
 	}
 
 	/**

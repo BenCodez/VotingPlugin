@@ -79,10 +79,10 @@ jobs:
       - name: Start disposable services
         run: |
           sudo systemctl start mysql
-          if [[ "${{ matrix.suite }}" == velocity || "${{ matrix.suite }}" == bungee ]]; then
+          if [[ "${{ matrix.suite }}" != standalone ]]; then
             docker run -d --name redis -p 127.0.0.1:6379:6379 redis:7-alpine
           fi
-          if [[ "${{ matrix.suite }}" == velocity ]]; then
+          if [[ "${{ matrix.suite }}" == velocity || "${{ matrix.suite }}" == neoforge ]]; then
             docker run -d --name mqtt -p 127.0.0.1:1883:1883 eclipse-mosquitto:2 mosquitto -c /mosquitto-no-auth.conf
           fi
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -103,6 +103,29 @@ jobs:
         run: |
           sha256sum VotingPlugin.jar
           "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" "${{ matrix.suite }}"
+
+      # Keep the ordinary artifact and socket checks independent of the optional transports.
+      - name: Test signed NeoForge transports with a disposable build
+        if: matrix.suite == 'neoforge' && (github.event.pull_request.number == 1803 || hashFiles('VotingPlugin/src/main/java/com/bencodez/votingplugin/neoforge/NeoForgeProxyBrokerService.java') != '')
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
+          TRANSPORT_REV: af4b4503fe2165d0ff06ed1046b435a3777bbb33
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/brokers"
+          if test -f VotingPlugin/src/main/java/com/bencodez/votingplugin/neoforge/NeoForgeProxyBrokerService.java; then
+            cp "$RUNNER_TEMP/vp/VotingPlugin.jar" "$RUNNER_TEMP/brokers/"
+          else
+            # PR 1803 only. Apply the pinned #1734 source delta locally without changing either branch.
+            git fetch --no-tags --unshallow origin "$GITHUB_SHA" "$TRANSPORT_REV"
+            git diff --binary "HEAD...$TRANSPORT_REV" -- VotingPlugin | git apply --3way
+            JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH" \
+              mvn -B -f VotingPlugin/pom.xml clean package
+            cp VotingPlugin/target/VotingPlugin.jar "$RUNNER_TEMP/brokers/"
+          fi
+          cd "$RUNNER_TEMP/brokers"
+          sha256sum VotingPlugin.jar
+          "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" neo-brokers
 
   dependency-submission:
     if: github.event_name == 'push'

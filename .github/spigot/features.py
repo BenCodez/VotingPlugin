@@ -166,6 +166,13 @@ def player_checks(server, verify, folder, backend, key):
     with server(client_dir, ["node", folder / "shop.cjs"], "Player ready") as client:
         marker("joined-ShopTester")
         marker("party-ShopTester", 0)
+        # Essentials can accept commands before AdvancedCore has its Vault provider.
+        # Check the whole log since the readiness line can precede the server banner.
+        deadline = time.monotonic() + 45
+        while "Successfully hooked into vault economy!" not in log.read_text(errors="replace"):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("VotingPlugin Vault economy hook")
+            time.sleep(.25)
         backend.send("essentials:eco set ShopTester 0")
         backend.expect(r"\$0(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
         vote(key, player, "SecondSite")

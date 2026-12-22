@@ -18,6 +18,7 @@ from contextlib import ExitStack, closing, contextmanager
 
 import yaml
 
+import control
 import features
 import identity
 import rollovers
@@ -190,9 +191,17 @@ def standalone(kind, storage, version):
     folder = ROOT / (kind + storage)
     data, cmd = install_backend(folder, kind, 25566, version)
     configure(data, database("standalone") if storage == "mysql" else None)
+    peer = None
     if kind == "paper" and storage == "sqlite":
         legacy_config(data)
-    with server(folder, cmd) as backend:
+    else:
+        peer = control.Control(data)
+        control.backend(data, "local", peer.hosted)
+    with server(folder, cmd, private=bool(peer)) as backend:
+        if peer:
+            control.platform(peer, data, True)
+        else:
+            assert not (data / "control/votingplugin-control.jar").exists()
         backend.send(f"adminvote vote {PLAYER} FirstSite")
         verify(backend, 1)
         # Change the actual configuration on disk before reloading.
@@ -211,9 +220,13 @@ def standalone(kind, storage, version):
                                         ("RemovePoints", 2, 4)]:
             backend.send(f"adminvote user OtherVoter {action} {amount}")
             verify(backend, 1, "OtherVoter", balance)
-    with server(folder, cmd) as backend:
+    control.wait("shutdown", control.closed, 30)
+    with server(folder, cmd, private=bool(peer)) as backend:
+        if peer:
+            control.platform(peer, data, False)
         verify(backend, 2, points=7)
         verify(backend, 1, "OtherVoter", 4)
+    control.wait("shutdown", control.closed, 30)
 
 
 def neo_receipt(data, vote_id, expected):
@@ -307,9 +320,21 @@ def wait_for_sockets(ports, *, listening):
         time.sleep(1)
 
 
+def signing_keys(data):
+    private = subprocess.check_output(["openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER"])
+    public = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                                     input=private)
+    path = data / "origin.key"
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        stream.write(base64.b64encode(private))
+    return base64.b64encode(public)
+
+
+@control.private_network()
 def network(suite, method):
     bungee = suite == "bungee"
-    neo = suite == "neoforge"
+    signed = suite == "neo-brokers"
+    neo = signed or suite == "neoforge"
     root = ROOT / method
     names = ("alpha", "neoforge" if neo else "beta")
     db = database("vp" + method.lower())
@@ -317,7 +342,10 @@ def network(suite, method):
     data, cmd = install_proxy(folder, bungee, names)
     sockets = {name: dict(Host=HOST, Port=1298+i) for i, name in enumerate(names)}
     ports = {1297, *(entry["Port"] for entry in sockets.values())}
-    if neo:
+    if signed:
+        verifier = signing_keys(data)
+        sockets["neoforge"]["ProxySigningKeyFile"] = "origin.key"
+    elif neo:
         (data / "neo.key").write_bytes(base64.b64encode(os.urandom(32)))
         sockets["neoforge"]["AuthenticationKeyFile"] = "neo.key"
     config = dict(Database=db, BungeeMethod=method, ProxyServerName="proxy1",
@@ -334,10 +362,14 @@ def network(suite, method):
     if method == "MYSQL":
         # Fresh MySQL authentication after a service restart on this disposable loopback DB.
         db["PublicKeyRetrieval"] = True
+    if signed:
+        config.update(VoteCacheUseMySQL=False, MultiProxySupport=False)
     if bungee:
         config["WaitUntilVoteDelay"] = {"FirstSite": dict(ServiceSite="FirstSite", VoteDelay=24)}
     if neo:
         config["ProxyBroadcast"] = dict(Enabled=True, Scope=dict(Mode="ALL_EXCEPT", Servers=["neoforge"]))
+    peer = control.Control(data, host=control.NETWORK)
+    config["Control"] = dict(control.connect("proxy1", control.NETWORK), Hosted=peer.hosted)
     write(data / "bungeeconfig.yml", config)
     private = method == "HTTP"
     outgoing = data / "http/outgoing-v1"
@@ -362,7 +394,7 @@ def network(suite, method):
                 pending = list(outgoing.glob("*/*.json"))
             proxy = stack.enter_context(server(folder, cmd, "Listening on",
                                                "end" if bungee else "shutdown",
-                                               private, recovering=bool(pending)))
+                                               True, recovering=bool(pending)))
             proxy.expect("Checking status with method: " + method, "votingpluginproxy status")
             backends = []
             for i, name in enumerate(names):
@@ -384,11 +416,32 @@ def network(suite, method):
                         proxy.send("votingpluginproxy httpcode " + name)
                         code = proxy.expect(r"(\S{60,})$").group(1)
                         settings["HTTP"] = dict(ConnectionCode=code)
-                    configure(backend, None if neo else db, settings, automatic=is_mod)
+                    if signed and is_mod:
+                        (backend / "origin.pub").write_bytes(verifier)
+                        settings.update(BungeeServer=dict(Name="proxy1"), ProxyVerificationKeyFile="origin.pub")
+                        shutil.copy(data / "secretkey.key", backend)
+                    # Paper's MySQL messenger uses the active user storage pool.
+                    # NeoForge keeps SQLite receipts and opens a separate broker connection.
+                    mysql_users = not neo or (signed and method == "MYSQL" and not is_mod)
+                    configure(backend, db if mysql_users else None, settings, automatic=is_mod)
+                    if signed and method == "MYSQL" and is_mod:
+                        path = backend / "Config.yml"
+                        write(path, dict(yaml.safe_load(path.read_text()), Database=db))
+                    if not is_mod:
+                        if method in ("MYSQL", "MQTT", "REDIS"):
+                            shutil.copy(data / "secretkey.key", backend)
+                        control.backend(backend, name, host=control.NETWORK)
+                        if method == "REDIS" and not neo:
+                            path = backend / "VoteSites.yml"
+                            sites = yaml.safe_load(path.read_text())
+                            first = sites["VoteSites"]["FirstSite"]
+                            first["Name"] = "Source Site" if name == "alpha" else "Destination Site"
+                            first["Rewards"] = {"Commands": ["say CI-" + name]}
+                            write(path, sites)
                     launches[name] = backend, launch
                 backend, launch = launches[name]
-                ready = "VotingPlugin NeoForge started.*proxy delivery active" if is_mod else r"Done \("
-                proc = stack.enter_context(server(target, launch, ready, private=private))
+                ready = "VotingPlugin NeoForge started.*proxy (?:delivery active|transport initialized)" if is_mod else r"Done \("
+                proc = stack.enter_context(server(target, launch, ready, private=True))
                 if is_mod:
                     mod_data = backend
                 else:
@@ -399,6 +452,7 @@ def network(suite, method):
                     backend.expect(f"Carrier{i} joined the game")
             if method == "SOCKETS":
                 wait_for_sockets(ports, listening=True)
+            control.network(peer, data, launches, index, method)
             proxy.send("votingpluginproxy status")
             proxy.expect("Checking status with method: " + method)
             proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
@@ -456,6 +510,9 @@ def network(suite, method):
                 clients.send("switch")
                 backends[1].expect("Carrier0 joined the game")
                 verify(backends[1], 1, "Carrier0")
+            if index == 2 and method == "REDIS" and not neo:
+                control.switch(peer, data, proxy, launches, backends, verify)
+        control.wait("proxy shutdown", lambda: control.closed(control.NETWORK), 30)
     if neo:
         # Check on-disk state after the proxy and mod have both stopped.
         neo_receipt(mod_data, completed[-1], 2)
@@ -473,15 +530,19 @@ def main(suite):
                   "Folia SQLite": lambda: standalone("folia", "sqlite", "1.21.11")}
     else:
         methods = {"velocity": ["REDIS", "MYSQL", "MQTT", "SOCKETS", "HTTP", "PLUGINMESSAGING"],
-                   "bungee": ["REDIS"], "neoforge": ["SOCKETS"]}[suite]
+                   "bungee": ["REDIS"], "neoforge": ["SOCKETS"],
+                   "neo-brokers": ["REDIS", "MQTT", "MYSQL"]}[suite]
         stages = {m: lambda m=m: network(suite, m) for m in methods}
     if suite == "standalone":
+        stages["Control lifecycle"] = lambda: control.standalone(server, configure, verify, install_backend)
         stages["NuVotifier and player features"] = lambda: features.network_votes(server, configure, verify, False)
     elif suite == "bungee":
         for storage in ("sqlite", "mysql"):
             stages["Upgrade " + storage] = lambda storage=storage: features.upgrade(server, configure, verify, storage)
     elif suite == "neoforge":
         stages["Concurrent VotifierPlus"] = lambda: features.network_votes(server, configure, verify, True)
+        stages["External Control"] = lambda: control.external(server, configure, verify, install_backend)
+        stages["Control startup failures"] = lambda: control.host_failures(server, configure, verify, install_backend)
     if suite == "standalone":
         stages["Calendar boundaries"] = lambda: rollovers.run(server, configure, verify, suite)
     elif suite in ("velocity", "bungee"):
