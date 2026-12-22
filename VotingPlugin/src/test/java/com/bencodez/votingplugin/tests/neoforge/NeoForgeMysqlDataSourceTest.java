@@ -18,6 +18,10 @@ class NeoForgeMysqlDataSourceTest {
         Object settings = settings(opaque, true);
         Configuration configuration = (Configuration) ReflectiveAccess.call(OWNER, null, "configuration",
                 new String[] {"Mysql"}, new Object[] {settings});
+        assertNotNull(configuration.nonMappedOptions());
+        assertTrue(configuration.nonMappedOptions().isEmpty());
+        assertEquals(1, configuration.addresses().size());
+        assertEquals("db.example", configuration.addresses().get(0).host);
         assertEquals("fixture?sslMode=disable", configuration.database());
         assertEquals(opaque, configuration.user());
         assertEquals(opaque, configuration.password());

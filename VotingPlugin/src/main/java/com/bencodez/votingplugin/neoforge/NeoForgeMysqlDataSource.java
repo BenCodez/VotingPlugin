@@ -20,7 +20,15 @@ final class NeoForgeMysqlDataSource {
 
     static Configuration configuration(NeoForgeProxyTransportConfiguration.Mysql settings) {
         // Programmatic fields keep database names and opaque credentials out of URL option parsing.
-        return new Configuration.Builder().addHost(settings.host(), settings.port()).database(settings.database())
+        // Connector/J 3.5.10 initializes nonMappedOptions only through parse().
+        // Replace the seed address before adding the configured endpoint.
+        Configuration.Builder builder;
+        try {
+            builder = Configuration.parse("jdbc:mariadb://localhost/").toBuilder().addresses();
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot initialize MariaDB driver defaults", failure);
+        }
+        return builder.addHost(settings.host(), settings.port()).database(settings.database())
                 .user(settings.username()).password(settings.password()).connectTimeout(2000).socketTimeout(2000)
                 .sslMode(settings.ssl() ? "verify-full" : "disable")
                 .allowPublicKeyRetrieval(settings.publicKeyRetrieval()).allowLocalInfile(false)
