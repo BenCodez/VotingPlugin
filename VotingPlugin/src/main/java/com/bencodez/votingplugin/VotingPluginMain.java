@@ -107,7 +107,6 @@ import com.bencodez.votingplugin.proxy.control.HostedControlManager;
 import com.bencodez.votingplugin.util.BoundedScheduledExecutor;
 import com.bencodez.votingplugin.util.BukkitCompletionScheduler;
 import com.bencodez.votingplugin.util.ControlCredentialFile.PendingAutoEnrollment;
-import com.bencodez.votingplugin.util.SqliteNativeLibrary;
 import com.bencodez.votingplugin.rewards.VotingPluginRewardRegistrar;
 import com.bencodez.votingplugin.servicesites.ServiceSiteHandler;
 import com.bencodez.votingplugin.signs.Signs;
@@ -689,11 +688,27 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 		return backendProcessedVoteCache;
 	}
 
+	/**
+	 * Returns the same active handler as {@link #getBackendProxyHandler()}, or null when inactive.
+	 *
+	 * @deprecated Use {@link #getBackendProxyHandler()} instead.
+	 */
+	@Deprecated(since = "7.2")
+	public BungeeHandler getBungeeHandler() {
+		return (BungeeHandler) backendProxyHandler;
+	}
+
+	// Both startup and staged replacement must publish the compatibility subtype.
+	@SuppressWarnings("deprecation")
+	private BackendProxyHandler createBackendProxyHandler() {
+		return new BungeeHandler(this, getOrCreateBackendProcessedVoteCache(),
+				getOrCreateBackendOrderedVoteOverflowQueue());
+	}
+
 	private void loadBungeeHandler() {
 		BackendProxyHandler candidate = null;
 		try {
-			candidate = new BackendProxyHandler(this, getOrCreateBackendProcessedVoteCache(),
-					getOrCreateBackendOrderedVoteOverflowQueue());
+			candidate = createBackendProxyHandler();
 			candidate.load();
 			backendProxyHandler = candidate;
 		} catch (RuntimeException failure) {
@@ -889,9 +904,6 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 		
 		voteMilestonesManager = new VoteMilestonesManager(this);
 		
-		voteStreakHandler = new VoteStreakHandler(this);
-		voteStreakHandler.reload();
-
 		registerCommands();
 		registerEvents();
 		refreshPlaceholderPlayerPresence();
@@ -1623,8 +1635,7 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 		boolean previousRequiresPreparation = previous != null
 				&& (deferredReplacementLoad || previous.requiresPreparationForReplacement()
 						|| previous.requiresRedisRetirement());
-		BackendProxyHandler replacement = new BackendProxyHandler(this, getOrCreateBackendProcessedVoteCache(),
-				getOrCreateBackendOrderedVoteOverflowQueue());
+		BackendProxyHandler replacement = createBackendProxyHandler();
 		if (!deferredReplacementLoad) {
 			try {
 				replacement.loadForReplacement();
@@ -2153,14 +2164,22 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 
 		setupFiles();
 		if ("SQLITE".equalsIgnoreCase(configFile.getData().getString("DataStorage", "SQLITE"))) {
-			try { SqliteNativeLibrary.ensureAvailable(getDataFolder().toPath().resolve("libraries")); }
-			catch (IOException failure) { throw new IllegalStateException("Could not prepare the SQLite native library", failure); }
+			try {
+				// Use the platform driver (or optional MySQLDriver plugin), as in 7.1.1.
+				Class.forName("org.sqlite.JDBC", false, VotingPluginMain.class.getClassLoader());
+			} catch (ClassNotFoundException | LinkageError failure) {
+				throw new IllegalStateException("SQLite JDBC is unavailable. Use a server-provided driver "
+						+ "or install a compatible MySQLDriver plugin and restart; no storage type was changed.", failure);
+			}
 		}
 
 		loadVoteSites();
 
 		votingPluginUserManager = new UserManager(this);
 		votingPluginUserManager.addCachingKeys();
+		// Configured streaks register user keys. AdvancedCore builds the SQL schema before onPostLoad.
+		voteStreakHandler = new VoteStreakHandler(this);
+		voteStreakHandler.reload();
 
 		updateAdvancedCoreHook();
 
