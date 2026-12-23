@@ -136,7 +136,7 @@ public abstract class VotingPluginProxy {
 	private static final String FORWARDED_QUEUE_TOTALS_PREFIX = "\u0000VP-FWD:";
 	private static final int FINAL_SHUTDOWN_PERSISTENCE_ATTEMPTS = 3;
 	private static final String REWARD_JOURNAL_TARGET_PREFIX = "__vp_reward_target__:";
-	private long lastTotalsRevision;
+	private TotalsRevisionSequence totalsRevisions;
 	private final Map<UUID, LiveVoteRetryState> liveVoteRetries = new LinkedHashMap<>();
 	private final Map<UUID, MultiProxyVoteRetry> multiProxyVoteRetries = new LinkedHashMap<>();
 	private final LinkedHashMap<UUID, Boolean> completedMultiProxyVotes = new LinkedHashMap<>();
@@ -1954,8 +1954,10 @@ public abstract class VotingPluginProxy {
 
 	/** Vote processing holds this proxy's monitor, so revisions follow the order totals are committed. */
 	private long nextTotalsRevision() {
-		lastTotalsRevision = Math.max(lastTotalsRevision + 1, System.currentTimeMillis());
-		return lastTotalsRevision;
+		if (totalsRevisions == null)
+			totalsRevisions = new TotalsRevisionSequence(
+					new File(getDataFolderPlugin(), "ProxyTotalsRevision.dat").toPath(), System::currentTimeMillis, this::warn);
+		return totalsRevisions.next();
 	}
 
 	private int getValue(ArrayList<Column> cols, String column, int toAdd) {
