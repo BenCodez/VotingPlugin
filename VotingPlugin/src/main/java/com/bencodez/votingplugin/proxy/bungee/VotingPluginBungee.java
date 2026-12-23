@@ -684,6 +684,8 @@ public class VotingPluginBungee extends Plugin implements Listener {
 		try {
 			IncomingVoteRuntimeResult result;
 			synchronized (reloadLock) {
+				// The lifecycle handoff may have finished while this callback waited for the lock.
+				if (!pendingIncomingVotes.contains(pending.getVoteId())) return;
 				result = processIncomingVote(pending.getPlayer(), pending.getService(), pending.getVoteId(), pending.getAcceptedAt());
 				if (result == IncomingVoteRuntimeResult.PROCESSED) pendingIncomingVotes.complete(pending);
 			}
@@ -711,6 +713,7 @@ public class VotingPluginBungee extends Plugin implements Listener {
 
 	private void persistTerminalPendingVote(PendingIncomingVote pending) {
 		synchronized (reloadLock) {
+			if (!pendingIncomingVotes.contains(pending.getVoteId())) return;
 			VotingPluginProxy runtime = votingPluginProxy;
 			if (runtime != null && runtime.retainIncomingVoteForRestart(pending)) {
 				pendingIncomingVotes.complete(pending);
@@ -773,6 +776,7 @@ public class VotingPluginBungee extends Plugin implements Listener {
 		if (!emergencyVotes.isEmpty()) {
 			try {
 				pendingIncomingVoteJournal().merge(emergencyVotes);
+				if (runtime != null) runtime.confirmEmergencyDelayRejectionsRetained(emergencyVotes);
 				for (PendingIncomingVote pending : emergencyPending) pendingIncomingVotes.complete(pending);
 				retained = true;
 				getLogger().warning("Accepted votes were preserved in the emergency lifecycle journal during " + reason);
@@ -780,6 +784,7 @@ public class VotingPluginBungee extends Plugin implements Listener {
 				getLogger().severe("Unable to write the primary emergency pending-vote journal: " + journalFailure.getMessage());
 				try {
 					pendingIncomingVoteRescueJournal().merge(emergencyVotes);
+					if (runtime != null) runtime.confirmEmergencyDelayRejectionsRetained(emergencyVotes);
 					for (PendingIncomingVote pending : emergencyPending) pendingIncomingVotes.complete(pending);
 					retained = true;
 					getLogger().warning("Accepted votes were preserved in the sibling rescue journal during " + reason);

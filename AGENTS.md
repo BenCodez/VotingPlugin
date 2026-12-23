@@ -39,6 +39,14 @@ artifact when dependencies change, avoid duplicate embedded packages, and update
 the package-phase size and runtime checks when a necessary dependency increases
 the artifact budget.
 
+### SQLite dependency ownership (mandatory)
+
+- Do not bundle SQLite JDBC Java classes, native libraries, or nested SQLite driver JARs in any downloadable VotingPlugin artifact (including universal, main, NeoForge, Fabric, numbered Jenkins and release artifacts). Do not relocate, hide or reintroduce SQLite through shaded/transitive dependencies. The ban is a hard packaging invariant, independent of the advisory size target.
+- Preserve SQLite storage functionality. Prefer the platform-provided JDBC driver on Bukkit/Spigot/Paper/Folia, as in 7.1.1. Where a compatible driver is absent, use the optional MySQLDriver provider from BenCodez/MySQLDriver or a loader-appropriate external provider maintained there. Proxy startup may stage the standard MySQLDriver plugin for a missing configured network JDBC driver. That provider also contains SQLite. A MySQL-only proxy must never request SQLite, open a SQLite connection, or extract its natives.
+- Keep SQLite JDBC dependencies test-scoped or provided/compile-only, never shaded. Test the actual output JAR and fail the package build on SQLite driver classes, native binaries, nested driver archives or dangling SQLite JDBC service entries. Apply the same rule to new profiles and modules.
+- Driver provisioning must be demand-driven, versioned and checksum-verified when automatic; do not hot-load executable plugin/mod downloads, overwrite administrator-managed installations, require MySQLDriver when a compatible platform driver is already available, or silently change storage types. Native loading and driver lifecycle belong to the external provider, not VotingPlugin.
+- Before shipping a packaging change, prove 7.1.1 drop-in SQLite upgrades and real server startup/transactions without a bundled driver on supported platforms, including offline startup with the platform or provider already installed. Require loader-visible external SQLite and actual NeoForge/Fabric acceptance before advertising support. Keep the rule and artifact checks enforced in future dependency updates.
+
 ## Drop-in upgrade and compatibility contract
 
 Treat compatibility as a release invariant for every new feature, refactor, fix, storage change, protocol change, and dependency change. Unless the task explicitly says otherwise, a VotingPlugin upgrade must be a **drop-in JAR replacement**: an administrator replaces the existing VotingPlugin JAR, starts/reloads as normally supported, and does not need any other deployment change.
@@ -180,8 +188,10 @@ authoritative.
 Legacy VoteLog read methods catch SQL failures and return empty/zero values, so the inspection layer must probe readability
 first. Preserve the 10-second JDBC statement timeout: summary/search/trace return `UNAVAILABLE` when logging is disabled,
 the adapter is missing, or the probe fails, while vote-site health exposes `voteLogReadable:false`, skips aggregates, and uses explicit unavailable or
-unreadable statuses instead of `NO_RECENT_VOTES`. The probe is point-in-time; legacy methods can still return empty if the
-database fails after it succeeds, so removing that race requires an explicit table error-result API.
+unreadable statuses instead of `NO_RECENT_VOTES`. During an inspection, preserve the worker-local strict read scope:
+a later SQL read failure returns `UNAVAILABLE`, never successful empty/zero data. Restore the prior scope on every exit
+and preserve legacy fallbacks outside inspections. The probe remains point-in-time and does not guarantee a transactional
+snapshot across multiple reads.
 
 VoteLog records selected events: vote receipt, vote milestone, vote-streak reward, top-voter reward, and vote-shop
 purchase. `IMMEDIATE` and `CACHED` describe processing status. A shared `voteId` correlates written rows, but the table is
