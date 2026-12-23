@@ -386,6 +386,33 @@ class NeoForgeProxySocketServiceTest {
     }
 
     @Test
+    void unreadableManagedTotalsAreRejectedInsteadOfImportedAsZero() throws IOException {
+        UUID playerId = UUID.randomUUID();
+        try (NeoForgeRuntime runtime = NeoForgeRuntimeAccess.start(directory)) {
+            CopyOnWriteArrayList<JsonEnvelope> sent = new CopyOnWriteArrayList<>();
+            try (NeoForgeProxySocketService service = service(runtime, sent)) {
+                sent.clear();
+                for (String totals : List.of("v2//50//bad//7//2//31//0//0//20", "v2//50//20//7//2////0//0//20",
+                        "v2//50//20//7//2", "v2//0//0//0//0//0//3//10//0", "v9//50//20//7//2//31//0//0//20",
+                        "v2//50//20//7//2//99999999999//0//0//20")) {
+                    NeoForgeProxySocketServiceAccess.receive(service, fromProxy(
+                            managedVote(UUID.randomUUID(), playerId, 200L, totals)));
+                    assertTrue(sent.isEmpty(), totals);
+                    assertTrue(runtime.deferredVotes().pending(playerId).isEmpty(), totals);
+                }
+                for (String totals : List.of("v1//50//20//7//2//31//4//0//0//20", "50//20//7//2//31//4//0//0//20",
+                        "v2//50//20//7//2//31//0//0//20//vp-occurrence-time:200")) {
+                    UUID voteId = UUID.randomUUID();
+                    NeoForgeProxySocketServiceAccess.receive(service, fromProxy(managedVote(voteId, playerId, 200L, totals)));
+                    assertEquals(new NeoForgeProxyTotals(50, 20, 7, 2, 31), runtime.deferredVotes().pending(playerId)
+                            .stream().filter(vote -> vote.voteId().equals(voteId)).findFirst().orElseThrow()
+                            .accountingDecision().proxyTotals(), totals);
+                }
+            }
+        }
+    }
+
+    @Test
     void managedTotalsSurviveRestartReleaseAndFence() throws IOException {
         UUID playerId = UUID.randomUUID();
         UUID voteId = UUID.randomUUID();
@@ -770,8 +797,12 @@ class NeoForgeProxySocketServiceTest {
     }
 
     private static JsonEnvelope managedVote(UUID voteId, UUID playerId, long time, VoteTotalsSnapshot totals) {
+        return managedVote(voteId, playerId, time, totals.toStorageString());
+    }
+
+    private static JsonEnvelope managedVote(UUID voteId, UUID playerId, long time, String totals) {
         return VotingPluginWire.requestVoteDeliveryAcknowledgement(VotingPluginWire.vote(
-                "Alex", playerId.toString(), "Service", time, true, true, totals.toStorageString(), voteId,
+                "Alex", playerId.toString(), "Service", time, true, true, totals, voteId,
                 true, false, 1, 1));
     }
 

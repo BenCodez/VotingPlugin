@@ -2,7 +2,7 @@ package com.bencodez.votingplugin.neoforge;
 
 import java.util.Optional;
 
-import com.bencodez.votingplugin.proxy.VoteTotalsSnapshot;
+import com.bencodez.votingplugin.proxy.VoteOccurrenceMetadata;
 
 /** Absolute player totals the proxy committed for one vote while BungeeManageTotals is enabled. */
 public record NeoForgeProxyTotals(int allTime, int month, int weekly, int daily, int points) {
@@ -13,13 +13,21 @@ public record NeoForgeProxyTotals(int allTime, int month, int weekly, int daily,
         }
     }
 
-    /** Empty when the proxy did not attach committed totals, which must never clear stored values. */
+    /**
+     * Empty when the proxy did not attach committed totals, which must never clear stored values.
+     * The shared snapshot parser turns unreadable numbers into zero, so the fields are read strictly here.
+     */
     static Optional<NeoForgeProxyTotals> read(String raw) {
-        VoteTotalsSnapshot totals = VoteTotalsSnapshot.parseStorage(raw);
+        if (raw == null) return Optional.empty();
+        String[] fields = VoteOccurrenceMetadata.stripCanonicalSuffix(raw).split("//", -1);
+        // Every known layout starts with these five totals, after an optional version.
+        int first = fields[0].equals("v1") || fields[0].equals("v2") ? 1 : 0;
+        if (fields.length < first + 5) return Optional.empty();
         try {
-            return Optional.of(new NeoForgeProxyTotals(totals.getAllTimeTotal(), totals.getMonthTotal(),
-                    totals.getWeeklyTotal(), totals.getDailyTotal(), totals.getPoints()));
-        } catch (IllegalArgumentException missing) {
+            return Optional.of(new NeoForgeProxyTotals(Integer.parseInt(fields[first].trim()),
+                    Integer.parseInt(fields[first + 1].trim()), Integer.parseInt(fields[first + 2].trim()),
+                    Integer.parseInt(fields[first + 3].trim()), Integer.parseInt(fields[first + 4].trim())));
+        } catch (IllegalArgumentException unusable) {
             return Optional.empty();
         }
     }
