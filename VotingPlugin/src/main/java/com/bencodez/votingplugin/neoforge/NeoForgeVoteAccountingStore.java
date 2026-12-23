@@ -37,7 +37,7 @@ public final class NeoForgeVoteAccountingStore {
     static final String WEEKLY_TOTAL = "WeeklyTotal";
     static final String POINTS = "Points";
     static final String LAST_VOTES = "LastVotes";
-    /** Vote time and all-time total of the newest imported proxy totals. */
+    /** Proxy commit order and all-time total of the newest imported proxy totals. */
     static final String PROXY_TOTALS_ORDER = "ProxyTotalsOrder";
 
     private final SqlUserBackend backend;
@@ -166,14 +166,14 @@ public final class NeoForgeVoteAccountingStore {
         NeoForgeProxyTotals proxyTotals = decision.proxyTotals();
         // A vote replayed late must not put back totals older than those already imported.
         if (proxyTotals != null
-                && isNewer(vote.voteTime(), proxyTotals.allTime(), current.string(PROXY_TOTALS_ORDER))) {
+                && isNewer(proxyTotals.orderFor(vote.voteTime()), proxyTotals.allTime(), current.string(PROXY_TOTALS_ORDER))) {
             allTimeTotal = proxyTotals.allTime();
             monthTotal = proxyTotals.month();
             dailyTotal = proxyTotals.daily();
             weeklyTotal = proxyTotals.weekly();
             points = proxyTotals.points();
             updates.put(PROXY_TOTALS_ORDER,
-                    new DataValueString(vote.voteTime() + "|" + proxyTotals.allTime()));
+                    new DataValueString(proxyTotals.orderFor(vote.voteTime()) + "|" + proxyTotals.allTime()));
         }
         updates.put(PLAYER_NAME, new DataValueString(identity.playerName()));
         updates.put(ALL_TIME_TOTAL, new DataValueInt(allTimeTotal));
@@ -186,14 +186,14 @@ public final class NeoForgeVoteAccountingStore {
                 allTimeTotal, monthTotal, dailyTotal, weeklyTotal, points, lastVotes), updates);
     }
 
-    private static boolean isNewer(long voteTime, int allTimeTotal, String importedOrder) {
+    private static boolean isNewer(long order, int allTimeTotal, String importedOrder) {
         if (importedOrder == null || importedOrder.isEmpty()) return true;
         String[] fields = importedOrder.split("\\|", -1);
         try {
             if (fields.length != 2) throw new NumberFormatException("Unexpected field count");
-            long importedTime = Long.parseLong(fields[0]);
-            return voteTime > importedTime
-                    || voteTime == importedTime && allTimeTotal > Integer.parseInt(fields[1]);
+            long imported = Long.parseLong(fields[0]);
+            return order > imported
+                    || order == imported && allTimeTotal > Integer.parseInt(fields[1]);
         } catch (NumberFormatException malformed) {
             return true;
         }

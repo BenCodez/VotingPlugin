@@ -43,6 +43,30 @@ public class VoteTotalsSnapshotStorageTest {
 	}
 
 	@Test
+	public void commitRevisionRoundTripsWithAndWithoutAdmissionEvidence() {
+		VoteTotalsSnapshot totals = new VoteTotalsSnapshot(9, 8, 7, 6, 5, 4, 3, 2);
+		String legacy = totals.toStorageString();
+		assertEquals(0L, VoteTotalsSnapshot.parseStorage(legacy).getCommitRevision());
+		for (boolean signed : new boolean[] {false, true}) {
+			totals.setLocalProxyOrigin(signed);
+			if (signed) totals.setLocalOriginProof("fixture.signature");
+			totals.setCommitRevision(1234L);
+			String stored = totals.toStorageString();
+			assertTrue(stored.startsWith(legacy + "//"));
+			VoteTotalsSnapshot restored = VoteTotalsSnapshot.parseStorage(VoteOccurrenceMetadata.store(stored, 99L));
+			assertEquals(1234L, restored.getCommitRevision());
+			assertEquals(signed, restored.isLocalProxyOrigin());
+			assertEquals(stored, restored.toStorageString());
+			for (String malformed : new String[] {"commit:01234", "commit:-1", "commit:0", "commit:x", "commit:"}) {
+				VoteTotalsSnapshot rejected = VoteTotalsSnapshot.parseStorage(stored.replace("commit:1234", malformed));
+				assertEquals(0L, rejected.getCommitRevision(), malformed);
+				assertFalse(rejected.isLocalProxyOrigin(), malformed);
+				assertEquals(9, rejected.getAllTimeTotal());
+			}
+		}
+	}
+
+	@Test
 	public void localAdmissionEvidenceSurvivesCanonicalOccurrenceTagsOnly() {
 		VoteTotalsSnapshot signed = new VoteTotalsSnapshot(9, 8, 7, 6, 5, 4, 3, 2);
 		signed.setLocalProxyOrigin(true);

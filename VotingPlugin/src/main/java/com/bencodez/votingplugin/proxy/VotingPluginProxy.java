@@ -136,6 +136,7 @@ public abstract class VotingPluginProxy {
 	private static final String FORWARDED_QUEUE_TOTALS_PREFIX = "\u0000VP-FWD:";
 	private static final int FINAL_SHUTDOWN_PERSISTENCE_ATTEMPTS = 3;
 	private static final String REWARD_JOURNAL_TARGET_PREFIX = "__vp_reward_target__:";
+	private long lastTotalsRevision;
 	private final Map<UUID, LiveVoteRetryState> liveVoteRetries = new LinkedHashMap<>();
 	private final Map<UUID, MultiProxyVoteRetry> multiProxyVoteRetries = new LinkedHashMap<>();
 	private final LinkedHashMap<UUID, Boolean> completedMultiProxyVotes = new LinkedHashMap<>();
@@ -1950,6 +1951,12 @@ public abstract class VotingPluginProxy {
 	public abstract String getProperName(String uuid, String playerName);
 
 	public abstract String getUUID(String playerName);
+
+	/** Vote processing holds this proxy's monitor, so revisions follow the order totals are committed. */
+	private long nextTotalsRevision() {
+		lastTotalsRevision = Math.max(lastTotalsRevision + 1, System.currentTimeMillis());
+		return lastTotalsRevision;
+	}
 
 	private int getValue(ArrayList<Column> cols, String column, int toAdd) {
 		for (Column d : cols) {
@@ -7261,6 +7268,7 @@ public abstract class VotingPluginProxy {
 
 					text = new VoteTotalsSnapshot(allTimeTotal, monthTotal, weeklyTotal, dailyTotal, points,
 							votePartyVotes, currentVotePartyVotesRequired, dateMonthTotal);
+					text.setCommitRevision(nextTotalsRevision());
 
 					ArrayList<Column> update = new ArrayList<>();
 					update.add(new Column("AllTimeTotal", new DataValueInt(allTimeTotal)));

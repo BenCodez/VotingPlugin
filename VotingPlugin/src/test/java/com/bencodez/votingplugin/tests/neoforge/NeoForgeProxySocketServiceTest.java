@@ -404,7 +404,7 @@ class NeoForgeProxySocketServiceTest {
                         "v2//50//20//7//2//31//0//0//20//vp-occurrence-time:200")) {
                     UUID voteId = UUID.randomUUID();
                     NeoForgeProxySocketServiceAccess.receive(service, fromProxy(managedVote(voteId, playerId, 200L, totals)));
-                    assertEquals(new NeoForgeProxyTotals(50, 20, 7, 2, 31), runtime.deferredVotes().pending(playerId)
+                    assertEquals(new NeoForgeProxyTotals(50, 20, 7, 2, 31, 0), runtime.deferredVotes().pending(playerId)
                             .stream().filter(vote -> vote.voteId().equals(voteId)).findFirst().orElseThrow()
                             .accountingDecision().proxyTotals(), totals);
                 }
@@ -421,7 +421,7 @@ class NeoForgeProxySocketServiceTest {
             try (NeoForgeProxySocketService service = service(runtime, sent)) {
                 sent.clear();
                 NeoForgeProxySocketServiceAccess.receive(service, fromProxy(
-                        managedVote(voteId, playerId, 200L, new VoteTotalsSnapshot(50, 20, 7, 2, 31, 3, 10, 20))));
+                        managedVote(voteId, playerId, 200L, "v2//50//20//7//2//31//3//10//20//commit:900")));
                 assertEquals(VotingPluginWire.SUB_VOTE_DELIVERY_ACK, only(sent).getSubChannel());
                 assertEquals(NeoForgeDeferredVoteStoreAccess.ReleaseResult.RELEASED,
                         NeoForgeDeferredVoteStoreAccess.release(runtime.deferredVotes(), playerId, voteId));
@@ -435,7 +435,7 @@ class NeoForgeProxySocketServiceTest {
             NeoForgeDeferredVote retained = runtime.deferredVotes().pending(playerId).get(0);
             assertTrue(retained.quarantined());
             assertTrue(retained.releaseRequested());
-            assertEquals(new NeoForgeProxyTotals(50, 20, 7, 2, 31), retained.accountingDecision().proxyTotals());
+            assertEquals(new NeoForgeProxyTotals(50, 20, 7, 2, 31, 900), retained.accountingDecision().proxyTotals());
         }
     }
 
@@ -462,6 +462,28 @@ class NeoForgeProxySocketServiceTest {
                         managedVote(afterReset, playerId, 300L, new VoteTotalsSnapshot(5, 1, 1, 1, 0, 0, 0, 1))));
                 complete(runtime, playerId, afterReset);
                 assertTotals(runtime, playerId, 5, 1, 1, 1, 0);
+            }
+        }
+    }
+
+    @Test
+    void retriedEarlierVoteKeepsItsLaterTotalsInEitherCompletionOrder() throws IOException {
+        for (boolean retriedFirst : new boolean[] {false, true}) {
+            UUID playerId = UUID.randomUUID();
+            UUID later = UUID.randomUUID();
+            UUID retried = UUID.randomUUID();
+            try (NeoForgeRuntime runtime = NeoForgeRuntimeAccess.start(directory)) {
+                CopyOnWriteArrayList<JsonEnvelope> sent = new CopyOnWriteArrayList<>();
+                try (NeoForgeProxySocketService service = service(runtime, sent)) {
+                    // The vote cast at 200 failed first and was counted after the vote cast at 300.
+                    NeoForgeProxySocketServiceAccess.receive(service, fromProxy(managedVote(later, playerId, 300L,
+                            "v2//50//20//7//2//31//0//0//20//commit:1000")));
+                    NeoForgeProxySocketServiceAccess.receive(service, fromProxy(managedVote(retried, playerId, 200L,
+                            "v2//51//21//8//3//32//0//0//21//commit:1001")));
+                    complete(runtime, playerId, retriedFirst ? retried : later);
+                    complete(runtime, playerId, retriedFirst ? later : retried);
+                    assertTotals(runtime, playerId, 51, 21, 8, 3, 32);
+                }
             }
         }
     }
