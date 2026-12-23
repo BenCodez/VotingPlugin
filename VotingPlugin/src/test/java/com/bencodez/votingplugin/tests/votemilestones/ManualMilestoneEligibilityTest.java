@@ -49,6 +49,30 @@ class ManualMilestoneEligibilityTest {
         // Reflection keeps the same regression executable against the pre-command production source.
         VoteMilestonesManager.class.getMethod("checkCurrentVoteTotals", VotingPluginUser.class).invoke(manager, user);
     }
+    @Test void manualChecksUseEachStoredPeriodIndependently() throws Exception {
+        var periods = Map.of(TopVoter.Daily, VoteMilestoneTotal.DAILY_VOTES,
+                TopVoter.Weekly, VoteMilestoneTotal.WEEKLY_VOTES,
+                TopVoter.Monthly, VoteMilestoneTotal.MONTHLY_VOTES);
+        var milestones = new LinkedHashMap<String, VoteMilestone>();
+        periods.forEach((period, total) -> milestones.put(period.name(), milestone(period.name(), total,
+                "VoteMilestones." + period.name() + ".Rewards", VoteMilestoneLimit.none())));
+        config(milestones);
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getPluginManager).thenReturn(mock(PluginManager.class));
+            for (TopVoter selected : periods.keySet()) {
+                for (TopVoter period : periods.keySet()) {
+                    when(user.getTotal(period)).thenReturn(period == selected ? 10 : 9);
+                }
+                clearInvocations(plugin.getRewardHandler());
+                check();
+                verify(plugin.getRewardHandler()).giveReward(eq(user), any(),
+                        eq("VoteMilestones." + selected.name() + ".Rewards"), any());
+                verify(plugin.getRewardHandler(), times(1)).giveReward(any(), any(), anyString(), any());
+            }
+        }
+        verify(user, never()).setTotal(any(), anyInt());
+    }
+
     @Test void exactThresholdUsesNormalLimitsAndDoesNotMutateOtherProgress() throws Exception {
         config(Map.of("ten", milestone("ten", VoteMilestoneTotal.ALLTIME_VOTES, "VoteMilestones.ten.Rewards",
                 new VoteMilestoneLimit(VoteMilestoneLimit.Type.WINDOW_DAY, 0))));

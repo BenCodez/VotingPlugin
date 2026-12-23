@@ -28,7 +28,7 @@ Do not use the developer-specific `dev` profile in automation.
 
 The main classifier removes only the NeoForge adapter package and its discovery
 metadata. It preserves proxy/backend support, shared core, libraries, license
-notices, services, configuration defaults and every SQLite entry in its input.
+notices, services and configuration defaults.
 The NeoForge classifier removes only the three other platform discovery files;
 it deliberately retains implementation and dependency classes until a separate
 compatibility assessment proves a narrower closure safe. It is a separate
@@ -37,14 +37,10 @@ acceptance. No dependency minimization, new runtime download or engine substitut
 is used. ZIP64 remains automatic, the manifest is first, and retained entry bytes
 must match the universal artifact in package-phase checks.
 
-The current default branch's SQLite native policy is inherited, not broadened or
-narrowed here. It does not embed every supported native architecture. Restoring
-full supported offline/native behavior is a separate dependency acceptance gate;
-these profile checks must not be represented as Windows/native acceptance. The
-frozen dependency candidate is not modified. Once that work is integrated, every
-additional SQLite/native/resource entry automatically flows to both classifiers
-and is covered by the retained-byte comparison. Custom native override behavior
-is not changed by profile extraction.
+No artifact contains a SQLite driver or its native libraries. SQLite comes from
+the server platform or the optional MySQLDriver provider, and the package checks
+reject any bundled copy in the universal artifact that both classifiers are
+derived from. These checks do not replace testing SQLite on a real server.
 
 Fabric has an existing standalone Gradle/Loom bootstrap in a separate open change.
 It is not on this baseline and does not yet implement the full vote-processing

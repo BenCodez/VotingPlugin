@@ -4,7 +4,7 @@ on:
   push:
     branches: [ "master" ]
   pull_request:
-    branches: [ "master" ]
+    branches: [ "master", "ci/live-platform-matrix" ]
 
 permissions:
   contents: read
@@ -16,6 +16,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.base_ref == 'ci/live-platform-matrix' && '0' || '1' }}
+      - name: Include master changes in stacked integration build
+        if: github.base_ref == 'ci/live-platform-matrix'
+        run: |
+          # The parent PR relies on master's external SQLite packaging.
+          # Combine only in this disposable checkout, without pushing any merge.
+          git rev-parse origin/master
+          git -c user.name=CI -c user.email=ci@example.invalid merge --no-commit --no-ff origin/master
       - name: Set up JDK 21
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
@@ -24,6 +32,15 @@ jobs:
           cache: maven
       - name: Build with Maven
         run: mvn -B -f VotingPlugin/pom.xml package
+      - name: Share the regular JAR before snapshot verification
+        if: github.repository == 'BenCodez/VotingPlugin'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: votingplugin
+          path: VotingPlugin/target/VotingPlugin.jar
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Verify numbered deploy-snapshot JAR
         run: |
           set -euo pipefail
@@ -33,7 +50,82 @@ jobs:
           mvn -B -f VotingPlugin/pom.xml -Pdeploy-snapshot -Dbuild.number=98765 -DskipTests package
           test -s "$artifact"
           unzip -t "$artifact" >/dev/null
+          mvn -B -f VotingPlugin/pom.xml -Pdeploy-snapshot -Dbuild.number=98765 surefire:test@packaged-artifact-test
           echo "Verified numbered snapshot artifact: $artifact"
+
+  integration:
+    needs: build
+    if: github.repository == 'BenCodez/VotingPlugin'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [standalone, velocity, bungee, neoforge]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: votingplugin
+          path: ${{ runner.temp }}/vp
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: |
+            21
+            25
+      - name: Start disposable services
+        run: |
+          sudo systemctl start mysql
+          if [[ "${{ matrix.suite }}" != standalone ]]; then
+            docker run -d --name redis -p 127.0.0.1:6379:6379 redis:7-alpine
+          fi
+          if [[ "${{ matrix.suite }}" == velocity || "${{ matrix.suite }}" == neoforge ]]; then
+            docker run -d --name mqtt -p 127.0.0.1:1883:1883 eclipse-mosquitto:2 mosquitto -c /mosquitto-no-auth.conf
+          fi
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install PyYAML==6.0.3
+      - name: Build the VotifierPlus fixture
+        if: matrix.suite == 'neoforge'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir receiver
+          curl -fsSL --retry 3 https://codeload.github.com/BenCodez/VotifierPlus/tar.gz/1453b2e88a174e8fd08ac213d22431c00ff4844f | tar -xz -C receiver --strip-components=1
+          mvn -B -f receiver/VotifierPlus/pom.xml -DskipTests package
+          cp receiver/VotifierPlus/target/VotifierPlus.jar vp/
+      - name: Run live checks
+        working-directory: ${{ runner.temp }}/vp
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
+        run: |
+          sha256sum VotingPlugin.jar
+          "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" "${{ matrix.suite }}"
+
+      # Keep the ordinary artifact and socket checks independent of the optional transports.
+      - name: Test signed NeoForge transports with a disposable build
+        if: matrix.suite == 'neoforge' && (github.event.pull_request.number == 1803 || hashFiles('VotingPlugin/src/main/java/com/bencodez/votingplugin/neoforge/NeoForgeProxyBrokerService.java') != '')
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
+          TRANSPORT_REV: af4b4503fe2165d0ff06ed1046b435a3777bbb33
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/brokers"
+          if test -f VotingPlugin/src/main/java/com/bencodez/votingplugin/neoforge/NeoForgeProxyBrokerService.java; then
+            cp "$RUNNER_TEMP/vp/VotingPlugin.jar" "$RUNNER_TEMP/brokers/"
+          else
+            # PR 1803 only. Apply the pinned #1734 source delta locally without changing either branch.
+            git fetch --no-tags --unshallow origin "$GITHUB_SHA" "$TRANSPORT_REV"
+            git diff --binary "HEAD...$TRANSPORT_REV" -- VotingPlugin | git apply --3way
+            JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH" \
+              mvn -B -f VotingPlugin/pom.xml clean package
+            cp VotingPlugin/target/VotingPlugin.jar "$RUNNER_TEMP/brokers/"
+          fi
+          cd "$RUNNER_TEMP/brokers"
+          sha256sum VotingPlugin.jar
+          "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" neo-brokers
 
   dependency-submission:
     if: github.event_name == 'push'

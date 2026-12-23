@@ -11,12 +11,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 import com.bencodez.simpleapi.sql.mysql.config.MysqlConfig;
-import com.google.gson.JsonObject;
 
 /** Test-only forwarding access to the non-public production VelocityDatabaseDriverInstaller. */
 @SuppressWarnings({"unchecked", "rawtypes"})
 public final class VelocityDatabaseDriverInstallerAccess implements ReflectiveAccess.View {
-    public static final URI LATEST_RELEASE = (URI) ReflectiveAccess.field("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", "LATEST_RELEASE");
     public static final String MYSQL = (String) ReflectiveAccess.field("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", "MYSQL");
     public static final String MARIADB = (String) ReflectiveAccess.field("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", "MARIADB");
     public static final String POSTGRESQL = (String) ReflectiveAccess.field("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", "POSTGRESQL");
@@ -36,7 +34,7 @@ public final class VelocityDatabaseDriverInstallerAccess implements ReflectiveAc
 
     public static String sha256(Path file) throws IOException { return (String) ReflectiveAccess.call("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", null, "sha256", new String[]{"Path"}, new Object[]{file}); }
     public static void validate(Path jar, String requiredDriver) throws IOException { ReflectiveAccess.call("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", null, "validate", new String[]{"Path", "String"}, new Object[]{jar, requiredDriver}); }
-    public static URI releaseArtifact(JsonObject release) throws IOException { return (URI) ReflectiveAccess.call("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", null, "releaseArtifact", new String[]{"JsonObject"}, new Object[]{release}); }
+    public static void downloadRelease(Path destination, ConnectionFactory connections) throws IOException { ReflectiveAccess.call("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", null, "downloadRelease", new String[]{"Path", "ConnectionFactory"}, new Object[]{destination, connections}); }
     public static InputStream request(URI uri, ConnectionFactory connections) throws IOException { return (InputStream) ReflectiveAccess.call("com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", null, "request", new String[]{"URI", "ConnectionFactory"}, new Object[]{uri, connections}); }
     @FunctionalInterface
     public interface DriverProbe {

@@ -23,6 +23,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 
+import com.bencodez.advancedcore.api.time.TimeChangeTransition;
 import com.bencodez.advancedcore.api.time.TimeType;
 import com.bencodez.advancedcore.api.time.events.DateChangedEvent;
 import com.bencodez.advancedcore.api.time.events.DayChangeEvent;
@@ -37,6 +38,7 @@ import com.bencodez.simpleapi.messages.MessageAPI;
 import com.bencodez.simpleapi.sql.Column;
 import com.bencodez.simpleapi.sql.DataType;
 import com.bencodez.votingplugin.VotingPluginMain;
+import com.bencodez.votingplugin.topvoter.SharedPeriodReset.Pass;
 import com.bencodez.votingplugin.user.VotingPluginUser;
 import com.bencodez.votingplugin.voteshop.service.VoteShopPurchaseService;
 
@@ -47,6 +49,7 @@ public class TopVoterHandler implements Listener {
 
 	private VotingPluginMain plugin;
 	private final TopVoterLoader loader;
+	private final SharedPeriodReset sharedReset = new SharedPeriodReset();
 
 	/**
 	 * Constructs a new top voter handler.
@@ -178,28 +181,31 @@ public class TopVoterHandler implements Listener {
 			return;
 		}
 		synchronized (VotingPluginMain.plugin) {
+			Pass pass = beginPeriod(TopVoter.Daily, event.getTransition());
+			if (pass == Pass.SKIP) return;
 			long startTime = System.currentTimeMillis();
-			if (plugin.getConfigFile().isStoreTopVotersDaily()) {
+			if (pass == Pass.LOCAL && plugin.getConfigFile().isStoreTopVotersDaily()) {
 				plugin.getLogger().info("Saving TopVoters Daily");
 				storeTopVoters(TopVoter.Daily);
 			}
 
-			plugin.getUserManager().copyColumnData(TopVoter.Daily.getColumnName(), TopVoter.Daily.getLastColumnName());
-			if (plugin.getConfigFile().isUseVoteStreaks() || plugin.getConfigFile().isUseHighestTotals()) {
+			archiveUnlessShared(TopVoter.Daily, event.getTransition());
+			if (plugin.getConfigFile().isUseVoteStreaks() || (pass == Pass.LOCAL && plugin.getConfigFile().isUseHighestTotals())) {
 				plugin.getUserManager().forEachUserKeys((uuid, columns) -> {
 					VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, false);
 					user.userDataFetechMode(UserDataFetchMode.TEMP_ONLY);
 					user.updateTempCacheWithColumns(columns);
 
 					if (plugin.getConfigFile().isUseVoteStreaks()) {
-						if (!user.voteStreakUpdatedToday(LocalDateTime.now().minusDays(1))) {
+						if (!user.voteStreakUpdatedToday(LocalDateTime.now().minusDays(1))
+								&& (pass == Pass.LOCAL || !user.voteStreakUpdatedToday(LocalDateTime.now()))) {
 							if (user.getDayVoteStreak() != 0) {
 								user.setDayVoteStreak(0);
 							}
 						}
 					}
 
-					if (plugin.getConfigFile().isUseHighestTotals()) {
+					if (pass == Pass.LOCAL && plugin.getConfigFile().isUseHighestTotals()) {
 						if (user.getHighestDailyTotal() < user.getTotal(TopVoter.Daily)) {
 							user.setHighestDailyTotal(user.getTotal(TopVoter.Daily));
 						}
@@ -210,15 +216,15 @@ public class TopVoterHandler implements Listener {
 				});
 			}
 
+			LinkedHashMap<TopVoterPlayer, Integer> archive = pass == Pass.LOCAL ? null : loadArchive(event.getTransition(), pass);
+			if (archive != null && plugin.getConfigFile().isStoreTopVotersDaily()) storeTopVoters(TopVoter.Daily, archive, pass);
 			try {
 				if (plugin.getSpecialRewardsConfig().isEnableDailyRewards()) {
 					HashMap<Integer, String> places = handlePlaces(
 							plugin.getSpecialRewardsConfig().getDailyPossibleRewardPlaces());
 					int i = 0;
 					int lastTotal = -1;
-					@SuppressWarnings("unchecked")
-					LinkedHashMap<TopVoterPlayer, Integer> clone = (LinkedHashMap<TopVoterPlayer, Integer>) plugin
-							.getTopVoter(TopVoter.Daily).clone();
+					LinkedHashMap<TopVoterPlayer, Integer> clone = archive != null ? archive : new LinkedHashMap<>(plugin.getTopVoter(TopVoter.Daily));
 					for (Entry<TopVoterPlayer, Integer> entry : clone.entrySet()) {
 						if (plugin.getConfigFile().isTopVoterAwardsTies()) {
 							if (entry.getValue().intValue() != lastTotal) {
@@ -231,7 +237,8 @@ public class TopVoterHandler implements Listener {
 							VotingPluginUser user = entry.getKey().getUser();
 							user.userDataFetechMode(UserDataFetchMode.TEMP_ONLY);
 							if (!plugin.getConfigFile().isTopVoterIgnorePermission() || !user.isTopVoterIgnore()) {
-								user.giveDailyTopVoterAward(i, places.get(i));
+								if (archive == null) user.giveDailyTopVoterAward(i, places.get(i));
+								else user.giveDailyTopVoterAward(i, places.get(i), entry.getValue());
 								plugin.getLogger().info(
 										"Giving daily top voter reward " + i + " to " + entry.getKey().getPlayerName());
 							}
@@ -251,7 +258,7 @@ public class TopVoterHandler implements Listener {
 			}
 
 			// give time for other servers to catch up
-			if (!plugin.getTopVoterHandler().bungeeHandleResets() && plugin.getBungeeSettings().isUseBungeecoord()) {
+			if (pass == Pass.LOCAL && !bungeeHandleResets() && plugin.getBungeeSettings().isUseBungeecoord()) {
 				plugin.debug("Delaying time change 10 seconds for other servers to catchup");
 				try {
 					Thread.sleep(10000);
@@ -260,7 +267,7 @@ public class TopVoterHandler implements Listener {
 				}
 			}
 			if (!bungeeHandleResets()) {
-				resetTotals(TopVoter.Daily);
+				resetPeriod(TopVoter.Daily, event.getTransition());
 			}
 
 			if (plugin.getStorageType().equals(UserStorage.MYSQL)) {
@@ -284,21 +291,26 @@ public class TopVoterHandler implements Listener {
 		}
 		long startTime = System.currentTimeMillis();
 		synchronized (VotingPluginMain.plugin) {
-			plugin.getLogger().info("Saving TopVoters Monthly");
-			storeTopVoters(TopVoter.Monthly);
-			if (!bungeeHandleResets()) {
-				plugin.getUserManager().copyColumnData(TopVoter.Monthly.getColumnName(),
-						TopVoter.Monthly.getLastColumnName());
-			}
+			Pass pass = beginPeriod(TopVoter.Monthly, event.getTransition());
+			if (pass == Pass.SKIP) return;
 			LocalDateTime lastMonthTime = plugin.getTimeChecker().getTime().minusMonths(1);
-			if (plugin.getConfigFile().isUseHighestTotals() || plugin.getConfigFile().isUseVoteStreaks()) {
+			if (pass == Pass.LOCAL) storeTopVoters(TopVoter.Monthly);
+			if (!bungeeHandleResets()) {
+				archiveUnlessShared(TopVoter.Monthly, event.getTransition());
+			}
+
+			if (plugin.getConfigFile().isUseVoteStreaks() || (pass == Pass.LOCAL && plugin.getConfigFile().isUseHighestTotals())) {
 				plugin.getUserManager().forEachUserKeys((uuid, columns) -> {
 					VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, false);
 					user.userDataFetechMode(UserDataFetchMode.TEMP_ONLY);
 					user.updateTempCacheWithColumns(columns);
 
 					if (plugin.getConfigFile().isUseVoteStreaks()) {
-						if (user.getTotal(TopVoter.Monthly, lastMonthTime) == 0 && user.getMonthVoteStreak() != 0) {
+						if (pass != Pass.LOCAL) {
+							if (pass.totals.getOrDefault(uuid, 0) >= pass.minimum) {
+								plugin.getSpecialRewards().checkVoteStreak(null, user, "Month", true);
+							}
+						} else if (user.getTotal(TopVoter.Monthly, lastMonthTime) == 0 && user.getMonthVoteStreak() != 0) {
 							user.setMonthVoteStreak(0);
 						} else {
 							if (!plugin.getSpecialRewardsConfig().isVoteStreakRequirementUsePercentage()
@@ -312,10 +324,7 @@ public class TopVoterHandler implements Listener {
 						}
 					}
 
-					// using new system
-					// user.setLastMonthTotal(user.getTotal(TopVoter.Monthly));
-
-					if (plugin.getConfigFile().isUseHighestTotals()) {
+					if (pass == Pass.LOCAL && plugin.getConfigFile().isUseHighestTotals()) {
 						if (user.getHighestMonthlyTotal() < user.getTotal(TopVoter.Monthly, lastMonthTime)) {
 							user.setHighestMonthlyTotal(user.getTotal(TopVoter.Monthly, lastMonthTime));
 						}
@@ -327,6 +336,8 @@ public class TopVoterHandler implements Listener {
 
 			}
 
+			LinkedHashMap<TopVoterPlayer, Integer> archive = pass == Pass.LOCAL ? null : loadArchive(event.getTransition(), pass);
+			if (archive != null) storeTopVoters(TopVoter.Monthly, archive, pass);
 			try {
 				if (plugin.getSpecialRewardsConfig().isEnableMonthlyAwards()) {
 					HashMap<Integer, String> places = handlePlaces(
@@ -335,7 +346,9 @@ public class TopVoterHandler implements Listener {
 					int lastTotal = -1;
 
 					LinkedHashMap<TopVoterPlayer, Integer> topVoters = null;
-					if (plugin.getConfigFile().isUseMonthDateTotalsAsPrimaryTotal()) {
+					if (archive != null) {
+						topVoters = archive;
+					} else if (plugin.getConfigFile().isUseMonthDateTotalsAsPrimaryTotal()) {
 						topVoters = getMonthlyTopVotersAtTime(lastMonthTime);
 					} else {
 						@SuppressWarnings("unchecked")
@@ -357,7 +370,8 @@ public class TopVoterHandler implements Listener {
 							VotingPluginUser user = entry.getKey().getUser();
 							user.userDataFetechMode(UserDataFetchMode.TEMP_ONLY);
 							if (!plugin.getConfigFile().isTopVoterIgnorePermission() || !user.isTopVoterIgnore()) {
-								user.giveMonthlyTopVoterAward(i, places.get(i));
+								if (archive == null) user.giveMonthlyTopVoterAward(i, places.get(i));
+								else user.giveMonthlyTopVoterAward(i, places.get(i), entry.getValue());
 								plugin.getLogger().info("Giving Monthly top voter reward " + i + " to "
 										+ entry.getKey().getPlayerName());
 							}
@@ -378,7 +392,7 @@ public class TopVoterHandler implements Listener {
 			}
 
 			// give time for other servers to catch up
-			if (!bungeeHandleResets() && plugin.getBungeeSettings().isUseBungeecoord()) {
+			if (pass == Pass.LOCAL && !bungeeHandleResets() && plugin.getBungeeSettings().isUseBungeecoord()) {
 				plugin.debug("Delaying time change 10 seconds for other servers to catchup");
 				try {
 					Thread.sleep(10000);
@@ -387,7 +401,7 @@ public class TopVoterHandler implements Listener {
 				}
 			}
 			if (!bungeeHandleResets()) {
-				resetTotals(TopVoter.Monthly);
+				resetPeriod(TopVoter.Monthly, event.getTransition());
 			}
 
 			if (plugin.getStorageType().equals(UserStorage.MYSQL)) {
@@ -431,21 +445,26 @@ public class TopVoterHandler implements Listener {
 		}
 		long startTime = System.currentTimeMillis();
 		synchronized (VotingPluginMain.plugin) {
-			if (plugin.getConfigFile().isStoreTopVotersWeekly()) {
+			Pass pass = beginPeriod(TopVoter.Weekly, event.getTransition());
+			if (pass == Pass.SKIP) return;
+			if (pass == Pass.LOCAL && plugin.getConfigFile().isStoreTopVotersWeekly()) {
 				plugin.getLogger().info("Saving TopVoters Weekly");
 				storeTopVoters(TopVoter.Weekly);
 			}
 
-			plugin.getUserManager().copyColumnData(TopVoter.Weekly.getColumnName(),
-					TopVoter.Weekly.getLastColumnName());
-			if (plugin.getConfigFile().isUseVoteStreaks() || plugin.getConfigFile().isUseHighestTotals()) {
+			archiveUnlessShared(TopVoter.Weekly, event.getTransition());
+			if (plugin.getConfigFile().isUseVoteStreaks() || (pass == Pass.LOCAL && plugin.getConfigFile().isUseHighestTotals())) {
 				plugin.getUserManager().forEachUserKeys((uuid, columns) -> {
 					VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, false);
 					user.userDataFetechMode(UserDataFetchMode.TEMP_ONLY);
 					user.updateTempCacheWithColumns(columns);
 
 					if (plugin.getConfigFile().isUseVoteStreaks()) {
-						if (user.getTotal(TopVoter.Weekly) == 0 && user.getWeekVoteStreak() != 0) {
+						if (pass != Pass.LOCAL) {
+							if (pass.totals.getOrDefault(uuid, 0) >= pass.minimum) {
+								plugin.getSpecialRewards().checkVoteStreak(null, user, "Week", true);
+							}
+						} else if (user.getTotal(TopVoter.Weekly) == 0 && user.getWeekVoteStreak() != 0) {
 							user.setWeekVoteStreak(0);
 						} else {
 							if (!plugin.getSpecialRewardsConfig().isVoteStreakRequirementUsePercentage()
@@ -458,7 +477,7 @@ public class TopVoterHandler implements Listener {
 						}
 					}
 
-					if (plugin.getConfigFile().isUseHighestTotals()) {
+					if (pass == Pass.LOCAL && plugin.getConfigFile().isUseHighestTotals()) {
 						if (user.getHighestWeeklyTotal() < user.getTotal(TopVoter.Weekly)) {
 							user.setHighestWeeklyTotal(user.getTotal(TopVoter.Weekly));
 						}
@@ -469,15 +488,15 @@ public class TopVoterHandler implements Listener {
 				});
 			}
 
+			LinkedHashMap<TopVoterPlayer, Integer> archive = pass == Pass.LOCAL ? null : loadArchive(event.getTransition(), pass);
+			if (archive != null && plugin.getConfigFile().isStoreTopVotersWeekly()) storeTopVoters(TopVoter.Weekly, archive, pass);
 			try {
 				if (plugin.getSpecialRewardsConfig().isEnableWeeklyAwards()) {
 					HashMap<Integer, String> places = handlePlaces(
 							plugin.getSpecialRewardsConfig().getWeeklyPossibleRewardPlaces());
 					int i = 0;
 					int lastTotal = -1;
-					@SuppressWarnings("unchecked")
-					LinkedHashMap<TopVoterPlayer, Integer> clone = (LinkedHashMap<TopVoterPlayer, Integer>) plugin
-							.getTopVoter(TopVoter.Weekly).clone();
+					LinkedHashMap<TopVoterPlayer, Integer> clone = archive != null ? archive : new LinkedHashMap<>(plugin.getTopVoter(TopVoter.Weekly));
 					for (Entry<TopVoterPlayer, Integer> entry : clone.entrySet()) {
 						if (plugin.getConfigFile().isTopVoterAwardsTies()) {
 							if (entry.getValue().intValue() != lastTotal) {
@@ -490,7 +509,8 @@ public class TopVoterHandler implements Listener {
 							VotingPluginUser user = entry.getKey().getUser();
 							user.userDataFetechMode(UserDataFetchMode.TEMP_ONLY);
 							if (!plugin.getConfigFile().isTopVoterIgnorePermission() || !user.isTopVoterIgnore()) {
-								user.giveWeeklyTopVoterAward(i, places.get(i));
+								if (archive == null) user.giveWeeklyTopVoterAward(i, places.get(i));
+								else user.giveWeeklyTopVoterAward(i, places.get(i), entry.getValue());
 								plugin.getLogger().info("Giving weekly top voter reward " + i + " to "
 										+ entry.getKey().getPlayerName());
 							}
@@ -510,7 +530,7 @@ public class TopVoterHandler implements Listener {
 			}
 
 			// give time for other servers to catch up
-			if (!plugin.getTopVoterHandler().bungeeHandleResets() && plugin.getBungeeSettings().isUseBungeecoord()) {
+			if (pass == Pass.LOCAL && !bungeeHandleResets() && plugin.getBungeeSettings().isUseBungeecoord()) {
 				plugin.debug("Delaying time change 10 seconds for other servers to catchup");
 				try {
 					Thread.sleep(10000);
@@ -519,7 +539,7 @@ public class TopVoterHandler implements Listener {
 				}
 			}
 			if (!bungeeHandleResets()) {
-				resetTotals(TopVoter.Weekly);
+				resetPeriod(TopVoter.Weekly, event.getTransition());
 			}
 
 			if (plugin.getStorageType().equals(UserStorage.MYSQL)) {
@@ -536,6 +556,89 @@ public class TopVoterHandler implements Listener {
 	 */
 	public void register() {
 		plugin.getServer().getPluginManager().registerEvents(this, plugin);
+	}
+
+	private boolean sharedLocalReset(TimeChangeTransition transition) {
+		return transition != null && plugin.getStorageType() == UserStorage.MYSQL
+				&& plugin.getBungeeSettings().isUseBungeecoord() && !bungeeHandleResets();
+	}
+
+	private Pass beginPeriod(TopVoter period, TimeChangeTransition transition) {
+		if (!sharedLocalReset(transition)) return Pass.LOCAL;
+		SharedPeriodReset.Options options = new SharedPeriodReset.Options();
+		options.highest = plugin.getConfigFile().isUseHighestTotals();
+		options.streaks = plugin.getConfigFile().isUseVoteStreaks();
+		LocalDateTime previous = plugin.getTimeChecker().getTime().minusMonths(1);
+		if (period == TopVoter.Monthly && plugin.getConfigFile().isUseMonthDateTotalsAsPrimaryTotal()) {
+			options.datedColumn = plugin.getVotingPluginUserManager().getMonthTotalsWithDatePath(previous);
+		}
+		if (period != TopVoter.Daily && options.streaks
+				&& plugin.getSpecialRewardsConfig().isVoteStreakRequirementUsePercentage()) {
+			double percentage = period == TopVoter.Weekly
+					? plugin.getSpecialRewardsConfig().getVoteStreakRequirementWeek()
+					: plugin.getSpecialRewardsConfig().getVoteStreakRequirementMonth();
+			int days = period == TopVoter.Weekly ? 7 : previous.getMonth().length(false);
+			double possible = (double) plugin.getVoteSiteManager().getVoteSitesEnabled().size() * days;
+			options.minimum = Math.max(1, (int) Math.floor(possible * percentage / 100) + 1);
+		}
+		Pass pass = sharedReset.begin(plugin.getMysql(), plugin.getDataFolder().toPath(), period, transition, options);
+		plugin.getMysql().clearCacheBasic();
+		return pass;
+	}
+
+	private LinkedHashMap<TopVoterPlayer, Integer> loadArchive(TimeChangeTransition transition,
+			Pass pass) {
+		TimeChangeTransition.Lease lease = transition.retain();
+		try {
+			LinkedHashMap<TopVoterPlayer, Integer> board = archivedBoard(pass);
+			lease.complete();
+			return board;
+		} catch (RuntimeException failure) {
+			lease.fail(failure);
+			throw failure;
+		}
+	}
+
+	private LinkedHashMap<TopVoterPlayer, Integer> archivedBoard(Pass pass) {
+		LinkedHashMap<TopVoterPlayer, Integer> board = new LinkedHashMap<>();
+		CountDownLatch done = new CountDownLatch(1);
+		ArrayList<String> excluded = getTopVoterBlackList();
+		plugin.getUserManager().forEachUserKeys((uuid, columns) -> {
+			if (uuid == null) return;
+			VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, false);
+			user.userDataFetechMode(UserDataFetchMode.TEMP_ONLY);
+			user.updateTempCacheWithColumns(columns);
+			try {
+				int total = pass.totals.getOrDefault(uuid, 0);
+				if (total > 0 && !user.isBanned() && !excluded.contains(user.getPlayerName())
+						&& (!plugin.getConfigFile().isTopVoterIgnorePermission() || !user.isTopVoterIgnore())) {
+					board.put(user.getTopVoterPlayer(), total);
+				}
+			} finally {
+				user.clearTempCache();
+			}
+		}, count -> done.countDown());
+		try {
+			if (!done.await(10, TimeUnit.MINUTES)) throw new IllegalStateException("Archived board timed out");
+		} catch (InterruptedException failure) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException("Archived board interrupted", failure);
+		}
+		return rankedBoard(board, plugin.getConfigFile().getMaxiumNumberOfTopVotersToLoad());
+	}
+
+	private void archiveUnlessShared(TopVoter period, TimeChangeTransition transition) {
+		if (!sharedLocalReset(transition)) {
+			plugin.getUserManager().copyColumnData(period.getColumnName(), period.getLastColumnName());
+		}
+	}
+
+	private void resetPeriod(TopVoter period, TimeChangeTransition transition) {
+		if (sharedLocalReset(transition)) {
+			sharedReset.finish(plugin.getDataFolder().toPath(), period, transition);
+		} else {
+			resetTotals(period);
+		}
 	}
 
 	/**
@@ -590,6 +693,10 @@ public class TopVoterHandler implements Listener {
 	 * @param top the top voter period to store
 	 */
 	public void storeTopVoters(TopVoter top) {
+		storeTopVoters(top, null, Pass.LOCAL);
+	}
+
+	private void storeTopVoters(TopVoter top, LinkedHashMap<TopVoterPlayer, Integer> archive, Pass pass) {
 		LocalDateTime time = LocalDateTime.now().minusDays(1);
 		String month = time.getMonth().toString();
 		int year = time.getYear();
@@ -611,7 +718,8 @@ public class TopVoterHandler implements Listener {
 			ArrayList<String> topVoters = new ArrayList<>();
 			int cTotal = 0;
 			try {
-				ArrayList<Integer> nums = plugin.getUserManager().getNumbersInColumn(cTop.getColumnName());
+				Iterable<Integer> nums = cTop == top && archive != null ? pass.totals.values()
+						: plugin.getUserManager().getNumbersInColumn(cTop.getColumnName());
 				for (Integer num : nums) {
 					cTotal += num.intValue();
 				}
@@ -619,10 +727,10 @@ public class TopVoterHandler implements Listener {
 			} catch (Exception e) {
 				e.printStackTrace();
 			}
-			if (plugin.getTopVoter().containsKey(cTop)) {
+			if ((cTop == top && archive != null) || plugin.getTopVoter().containsKey(cTop)) {
 
 				int count = 1;
-				for (Entry<TopVoterPlayer, Integer> entry : plugin.getTopVoter(cTop).entrySet()) {
+				for (Entry<TopVoterPlayer, Integer> entry : (cTop == top && archive != null ? archive : plugin.getTopVoter(cTop)).entrySet()) {
 					topVoters.add(count + ": " + entry.getKey().getPlayerName() + ": " + entry.getValue());
 					count++;
 				}
@@ -878,17 +986,7 @@ public class TopVoterHandler implements Listener {
 
 		int limitSize = plugin.getConfigFile().getMaxiumNumberOfTopVotersToLoad();
 		for (Entry<TopVoter, LinkedHashMap<TopVoterPlayer, Integer>> entry : tempTopVoter.entrySet()) {
-			LinkedHashMap<TopVoterPlayer, Integer> map = entry.getValue();
-			map = sortByValues(map, false);
-			if (limitSize > 0) {
-				ArrayList<TopVoterPlayer> listKeys = new ArrayList<>(map.keySet());
-				if (listKeys.size() > limitSize) {
-					for (int i = listKeys.size() - 1; i >= 0 && i >= limitSize; i--) {
-						map.remove(listKeys.get(i));
-					}
-				}
-
-			}
+			LinkedHashMap<TopVoterPlayer, Integer> map = rankedBoard(entry.getValue(), limitSize);
 			tempTopVoter.put(entry.getKey(), map);
 			plugin.setTopVoter(tempTopVoter);
 			plugin.debug(entry.getKey().getName() + " TopVoter loaded, number of players " + map.size());
@@ -896,5 +994,15 @@ public class TopVoterHandler implements Listener {
 		}
 
 		plugin.debug("Updated TopVoter");
+	}
+
+	private static LinkedHashMap<TopVoterPlayer, Integer> rankedBoard(
+			LinkedHashMap<TopVoterPlayer, Integer> board, int limit) {
+		LinkedHashMap<TopVoterPlayer, Integer> sorted = TopVoterRanking.sortByValues(board, false);
+		if (limit > 0 && sorted.size() > limit) {
+			ArrayList<TopVoterPlayer> keys = new ArrayList<>(sorted.keySet());
+			for (int i = limit; i < keys.size(); i++) sorted.remove(keys.get(i));
+		}
+		return sorted;
 	}
 }

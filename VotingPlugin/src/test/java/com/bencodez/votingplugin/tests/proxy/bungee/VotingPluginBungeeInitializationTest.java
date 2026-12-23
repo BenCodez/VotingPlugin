@@ -301,6 +301,15 @@ class VotingPluginBungeeInitializationTest {
 		when(runtime.retainIncomingVoteForRestart(any(PendingIncomingVote.class))).thenReturn(false);
 
 		plugin.acceptIncomingVote("Player", "Service");
+		PendingIncomingVote pending = ((PendingIncomingVoteQueue) getField(plugin, "pendingIncomingVotes")).snapshot().get(0);
+		com.bencodez.votingplugin.timequeue.VoteTimeQueue rejected =
+				new com.bencodez.votingplugin.timequeue.VoteTimeQueue(pending.getVoteId(), "Player", "Service", pending.getAcceptedAt());
+		rejected.markDelayRejected();
+		when(runtime.snapshotIncomingVoteForRestart(pending)).thenReturn(rejected);
+		doAnswer(invocation -> {
+			assertTrue(new PendingIncomingVoteJournal(dataDirectory).load().get(0).isDelayRejected());
+			return null;
+		}).when(runtime).confirmEmergencyDelayRejectionsRetained(any());
 		java.lang.reflect.Method persist = VotingPluginBungee.class.getDeclaredMethod(
 				"persistPendingIncomingVotes", VotingPluginProxy.class, String.class);
 		persist.setAccessible(true);
@@ -308,6 +317,7 @@ class VotingPluginBungeeInitializationTest {
 		assertTrue((Boolean) ReflectiveAccess.invoke(persist, plugin, new Object[]{runtime, "test shutdown"}));
 		assertEquals(0, ((PendingIncomingVoteQueue) getField(plugin, "pendingIncomingVotes")).size());
 		assertEquals(1, new PendingIncomingVoteJournal(dataDirectory).load().size());
+		verify(runtime).confirmEmergencyDelayRejectionsRetained(eq(java.util.List.of(rejected)));
 	}
 
 	@Test
@@ -315,7 +325,11 @@ class VotingPluginBungeeInitializationTest {
 		VotingPluginBungee plugin = mock(VotingPluginBungee.class, CALLS_REAL_METHODS);
 		VotingPluginProxy runtime = mock(VotingPluginProxy.class);
 		PendingIncomingVoteQueue queue = new PendingIncomingVoteQueue();
-		queue.admit("Player", "Service");
+		PendingIncomingVote pending = queue.admit("Player", "Service");
+		com.bencodez.votingplugin.timequeue.VoteTimeQueue rejected =
+				new com.bencodez.votingplugin.timequeue.VoteTimeQueue(pending.getVoteId(), "Player", "Service", pending.getAcceptedAt());
+		rejected.markDelayRejected();
+		when(runtime.snapshotIncomingVoteForRestart(pending)).thenReturn(rejected);
 		PendingIncomingVoteJournal primary = mock(PendingIncomingVoteJournal.class);
 		PendingIncomingVoteJournal rescue = mock(PendingIncomingVoteJournal.class);
 		setField(plugin, "reloadLock", new Object());
@@ -326,14 +340,20 @@ class VotingPluginBungeeInitializationTest {
 		when(plugin.getLogger()).thenReturn(java.util.logging.Logger.getLogger("VotingPluginBungeeInitializationTest"));
 		when(runtime.retainIncomingVoteForRestart(any(PendingIncomingVote.class))).thenReturn(false);
 		doThrow(new java.io.IOException("primary unavailable")).when(primary).merge(any());
+		doThrow(new java.io.IOException("rescue unavailable")).doNothing().when(rescue).merge(any());
 		java.lang.reflect.Method persist = VotingPluginBungee.class.getDeclaredMethod(
 				"persistPendingIncomingVotes", VotingPluginProxy.class, String.class);
 		persist.setAccessible(true);
 
-		assertTrue((Boolean) ReflectiveAccess.invoke(persist, plugin, new Object[]{runtime, "test shutdown"}));
+		assertFalse((Boolean) ReflectiveAccess.invoke(persist, plugin, new Object[]{runtime, "test shutdown"}));
+		assertEquals(1, queue.size());
+		verify(runtime, never()).confirmEmergencyDelayRejectionsRetained(any());
 
+		assertTrue((Boolean) ReflectiveAccess.invoke(persist, plugin, new Object[]{runtime, "test shutdown"}));
 		assertEquals(0, queue.size());
-		verify(rescue).merge(any());
+		org.mockito.InOrder order = org.mockito.Mockito.inOrder(rescue, runtime);
+		order.verify(rescue, org.mockito.Mockito.times(2)).merge(any());
+		order.verify(runtime).confirmEmergencyDelayRejectionsRetained(eq(java.util.List.of(rejected)));
 	}
 
 	@Test
