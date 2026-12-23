@@ -55,10 +55,15 @@ class Console:
         # acknowledged, by design. Freeze the JVM and kill it between deliveries.
         deadline = time.monotonic() + 30
         while journal:
-            self.process.send_signal(signal.SIGSTOP)
-            os.waitid(os.P_PID, self.process.pid, os.WSTOPPED)
-            if not any(journal.glob("*.running")):
-                break
+            try:
+                self.process.send_signal(signal.SIGSTOP)
+                os.waitid(os.P_PID, self.process.pid, os.WSTOPPED)
+                if not any(journal.glob("*.running")):
+                    break
+            except BaseException:
+                # Never leave a frozen JVM for the normal shutdown path.
+                self.process.send_signal(signal.SIGCONT)
+                raise
             self.process.send_signal(signal.SIGCONT)
             if time.monotonic() >= deadline:
                 raise TimeoutError("A delivery stayed RUNNING before the simulated outage")
