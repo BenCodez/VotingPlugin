@@ -69,7 +69,8 @@ def vote(key, player, site, barrier=None):
 def network_votes(server, configure, verify, plus):
     folder = ROOT / ("plus" if plus else "nu")
     data, cmd = install_backend(folder, "paper", 25566, "1.21.8")
-    configure(data)
+    # This fixture checks explicit admin resets. Scheduled rollovers run separately.
+    configure(data, automatic=plus)
     plugins = data.parent
     if plus:
         shutil.copy(ROOT / "VotifierPlus.jar", plugins)
@@ -174,12 +175,12 @@ def player_checks(server, verify, folder, backend, key):
                 raise TimeoutError("VotingPlugin Vault economy hook")
             time.sleep(.25)
         backend.send("essentials:eco set ShopTester 0")
-        backend.expect(r"\$0(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
+        backend.expect(r"Balance of ShopTester: \$0(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
         vote(key, player, "SecondSite")
         verify(backend, 2, player)
         for reward in ("party", "milestone", "streak"):
             marker(reward + "-ShopTester")
-        check_output(r"\$17(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
+        check_output(r"Balance of ShopTester: \$17(?:\.00)?(?![\d.,]\d|\d)", "essentials:balance ShopTester")
         check_output(r"ci\.voted.*true", "lp user ShopTester permission check ci.voted")
         for site in ("FirstSite", "SecondSite"):
             vote(key, player, site)

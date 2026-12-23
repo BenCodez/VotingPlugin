@@ -11,6 +11,7 @@ import uuid
 
 import yaml
 
+from identity import TABLE, sql
 from platforms import HOST, ROOT, database, install_backend, install_proxy, write
 
 PLAYER = "CalendarVoter"
@@ -67,6 +68,30 @@ def check_events(logs, expected, coordinated):
         print(path.parent.name, "automatic events verified", expected)
 
 
+def staggered_reset(proxy, backends, verify, delayed, schema, month, day):
+    alpha, beta = backends
+    alpha.expect("Finished processing DAY changes", timeout=150)
+    totals([alpha], verify, 1, "0 0 0")
+    # Beta is still before midnight. Distinguish the one archived vote from
+    # two new votes, and require actual receipts on both servers before release.
+    for count, site in enumerate(("SecondSite", "FirstSite"), 2):
+        vote(proxy, backends, site)
+        totals(backends, verify, count, " ".join([str(count - 1)] * 3))
+    print("Both backends received two votes between local resets")
+    position(delayed, month, day, 59, 45)
+    beta.expect("Finished processing DAY changes", timeout=150)
+    totals(backends, verify, 3, "2 2 2")
+    rows = sql(schema, f"SELECT DailyTotal, WeeklyTotal, MonthTotal, LastDailyTotal, "
+                       f"LastWeeklyTotal, LastMonthTotal, AllTimeTotal, Points FROM {TABLE} "
+                       f"WHERE PlayerName='{PLAYER}'")
+    if rows != ["2\t2\t2\t1\t1\t1\t3\t9"]:
+        raise AssertionError(f"Staggered rollover lost votes or overwrote archives: {rows}")
+    vote(proxy, backends, "SecondSite")
+    totals(backends, verify, 4, "3 3 3")
+    time.sleep(7)
+    totals(backends, verify, 4, "3 3 3")
+
+
 def run(server, configure, verify, suite, coordinated=False):
     network = suite != "standalone"
     root = ROOT / ("calendar" + ("shared" if coordinated else "local"))
@@ -76,6 +101,10 @@ def run(server, configure, verify, suite, coordinated=False):
     subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-Wall", "-Werror",
                     Path(__file__).with_name("calendar_clock.c"), "-ldl",
                     "-o", clock.with_suffix(".so")], check=True)
+    # Both files resolve to clock.so but only alpha shares the proxy offset.
+    delayed = clock.with_suffix(".beta") if network and not coordinated else None
+    if delayed:
+        delayed.write_bytes(struct.pack("q", 0))
     db = database(root.name) if network else None
     sync = dict(Enabled=coordinated, UseMainMySQL=True)
     proxy = None
@@ -102,10 +131,15 @@ def run(server, configure, verify, suite, coordinated=False):
                             Redis=dict(Host=HOST, Port=6379), GlobalData=sync) if network else None
             configure(data, db, settings)
             config = yaml.safe_load((data / "Config.yml").read_text())
+            if delayed:
+                # Only beta maintains highest totals. Both backends must share a single streak increment.
+                config.update(UseHighestTotals=name == "beta", UseVoteStreaks=True,
+                              UseMonthDateTotalsAsPrimaryTotal=False)
             config["Format"]["Commands"]["Vote"]["Total"].append(
                 "CI-periods %player% %DailyTotal% %WeeklyTotal% %MonthlyTotal%")
             write(data / "Config.yml", config)
-            backends.append(stack.enter_context(server(folder, timed(cmd, clock))))
+            offset = delayed if delayed and name == "beta" else clock
+            backends.append(stack.enter_context(server(folder, timed(cmd, offset))))
             folders.append(folder)
 
         # US weeks start on Sunday. July 31, 2027 is Saturday, so on the
@@ -116,17 +150,46 @@ def run(server, configure, verify, suite, coordinated=False):
                   (1, 30, ["WEEK", "DAY"], "0 0 2", "1 1 3"),
                   (1, 31, ["MONTH", "DAY"], "0 1 0", "1 2 1")])
         position(clock, *cases[0][:2], 40, 0)
+        if delayed:
+            position(delayed, *cases[0][:2], 40, 0)
         # Let first-run marker initialization, GlobalData registration and
         # initial empty-table transitions settle before recording any votes.
         time.sleep(125)
         vote(proxy, backends, "FirstSite")
         totals(backends, verify, 1, "1 1 1")
+        # Exercise a populated legacy table on Velocity. Bungee keeps the ordinary InnoDB path.
+        legacy = suite == "velocity" and not coordinated
+        if legacy:
+            schema = db["Database"]
+            engine = ("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                      f"AND TABLE_NAME='{TABLE}'")
+            sql(schema, f"ALTER TABLE {TABLE} ENGINE=MyISAM")
+            if sql(schema, engine) != ["MyISAM"]:
+                raise AssertionError("Legacy users table fixture was not created")
         for count, (month, day, expected, reset, after) in enumerate(cases, 1):
             logs = {p: p.stat().st_size for p in (f / "console.log" for f in folders)}
             position(clock, month, day, 59, 45)
+            if delayed:
+                staggered_reset(proxy, backends, verify, delayed, db["Database"], month, day)
+                # The late backend sees two current votes, but must rank the single archived vote.
+                for name in NAMES:
+                    directory = root / name / "plugins/VotingPlugin/TopVoter/Monthly"
+                    files = list(directory.glob("*.yml"))
+                    if not files:
+                        raise AssertionError(f"No monthly archive on {name}")
+                    archive = yaml.safe_load(max(files, key=lambda f: f.stat().st_mtime_ns).read_text())
+                    if f"1: {PLAYER}: 1" not in archive["Monthly"]:
+                        raise AssertionError(f"Wrong monthly award snapshot on {name}: {archive['Monthly']}")
+                maintenance = sql(db["Database"], f"SELECT HighestDailyTotal, HighestWeeklyTotal, "
+                                  f"HighestMonthlyTotal, WeekVoteStreak, MonthVoteStreak FROM {TABLE} "
+                                  f"WHERE PlayerName='{PLAYER}'")
+                if maintenance != ["1\t1\t1\t1\t1"]:
+                    raise AssertionError(f"Shared period maintenance mismatch: {maintenance}")
+                if legacy and sql(schema, engine) != ["InnoDB"]:
+                    raise AssertionError("Rollover did not upgrade the legacy users table")
+                check_events(logs, expected, coordinated)
+                continue
             for backend in backends:
-                # Shared totals may already be zero while a second local scheduler
-                # is still waiting to clear them. DAY is always processed last.
                 if not coordinated:
                     backend.expect("Finished processing DAY changes", timeout=150)
                 backend.expect("CI-periods " + PLAYER + " 0 ", "vote total " + PLAYER, timeout=150)
