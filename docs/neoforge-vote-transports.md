@@ -22,6 +22,10 @@ backend identity. The established `UseBungeecoord` spelling is also recognized;
 an explicit `UseBungeecord: false` takes precedence. Inactive transport settings
 are ignored. Unsupported methods fail configuration validation.
 
+Keep `BungeeManageTotals: true` in the proxy's `bungeeconfig.yml` (the default) so
+NeoForge imports the proxy's vote totals. `false` is also accepted and makes NeoForge
+count votes locally. See the [receiver setup](neoforge-bootstrap.md) for both modes.
+
 Redis uses `Redis.Host`, `Port`, `Username`, `Password`, `Db-Index`, `SSL` and
 `Prefix`. MQTT uses `MQTT.BrokerURL`, `Username`, `Password`, `Prefix` and optional
 `ClientID` (defaulting to `Server`). Preserve prefixes exactly on both sides.

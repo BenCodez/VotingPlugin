@@ -39,6 +39,7 @@ final class NeoForgeProxyMessageService implements AutoCloseable {
     private final AtomicBoolean open = new AtomicBoolean(true);
     private final AtomicBoolean presenceDirty = new AtomicBoolean();
     private final AtomicBoolean broadcastWarningLogged = new AtomicBoolean();
+    private final AtomicBoolean missingTotalsWarningLogged = new AtomicBoolean();
     private final Object presenceLock = new Object();
     private final Object sendLock = new Object();
     private final Object timestampLock = new Object();
@@ -143,15 +144,25 @@ final class NeoForgeProxyMessageService implements AutoCloseable {
         } catch (IllegalArgumentException invalid) {
             return false;
         }
-        // NeoForge does not yet import a proxy-owned totals snapshot. Fail closed
-        // instead of silently completing a vote with incorrect totals.
-        if (vote.manageTotals || !vote.setTotals || vote.numberOfVotes < 1
+        if (!vote.setTotals || vote.numberOfVotes < 1
                 || vote.num < 1 || vote.num > vote.numberOfVotes) return false;
+        NeoForgeProxyTotals proxyTotals = null;
+        if (vote.manageTotals) {
+            proxyTotals = NeoForgeProxyTotals.read(vote.totals).orElse(null);
+            // Fail closed: completing the vote here would silently lose its totals.
+            if (proxyTotals == null) {
+                if (missingTotalsWarningLogged.compareAndSet(false, true)) {
+                    LOGGER.warning("Proxy manages vote totals but sent a vote without them; "
+                            + "such deliveries remain unacknowledged.");
+                }
+                return false;
+            }
+        }
         boolean currentlyOnline = players.online(playerId).isPresent();
         boolean wasOnline = vote.wasOnlineKnown ? vote.wasOnline : currentlyOnline;
         NeoForgeVoteResult result = processor.process(new NeoForgeVoteRequest(vote.voteId, playerId,
-                vote.player, vote.service, vote.time, vote.realVote, true,
-                currentlyOnline, wasOnline, NeoForgeVoteRequest.Scope.COMPLETE));
+                vote.player, vote.service, vote.time, vote.realVote, proxyTotals == null,
+                currentlyOnline, wasOnline, NeoForgeVoteRequest.Scope.COMPLETE, proxyTotals));
         boolean retained = result.durablyRetained() || result.durablyCompleted();
         if (VotingPluginWire.requestsVoteDeliveryAcknowledgement(envelope) && retained) {
             send(VotingPluginWire.voteDeliveryAcknowledgement(server, vote.voteId,

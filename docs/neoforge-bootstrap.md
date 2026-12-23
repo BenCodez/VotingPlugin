@@ -48,12 +48,16 @@ SpigotServers:
     Host: 127.0.0.1
     Port: 1298
     AuthenticationKeyFile: neoforge-socket-auth.key
-BungeeManageTotals: false
+BungeeManageTotals: true
 ```
 
 `BungeeServer.Name` must match the proxy's `ProxyServerName`. Authentication covers the complete envelope, sender and destination identities, a timestamp, and a bounded replay nonce before NeoForge admits the vote. Existing Bukkit socket backends without `AuthenticationKeyFile` retain their legacy behavior; NeoForge refuses to start its socket receiver without this per-backend key.
 
-`BungeeManageTotals` must remain `false` for a NeoForge target in this version because NeoForge does not yet import proxy-owned total snapshots. The NeoForge receiver rejects rather than acknowledges incompatible managed-total or batched envelopes. Presence, status probes, stable vote IDs, durable delivery acknowledgements, receipt-release acknowledgements, and restart retries use the existing proxy protocol. A full deferred inbox is not acknowledged, so the proxy retains and retries the occurrence.
+Keep the proxy's `BungeeManageTotals: true`, which is its default and the recommended setting. The proxy then counts each vote once and NeoForge copies the resulting all-time, monthly, weekly, daily and point totals into its own SQLite storage when the vote completes. These totals replace the local values, including any counted while the setting was `false`. A vote completed late never restores older totals. NeoForge only learns about resets, spent points and votes handled by other backends from the player's next completed vote.
+
+`BungeeManageTotals: false` also works. NeoForge then adds each vote to its own totals using its `Config.yml` settings, and those totals are not shared with other servers.
+
+A managed vote that arrives without the proxy's totals is not acknowledged, so the proxy retains it. Batched envelopes with inconsistent counts are rejected in the same way. Presence, status probes, stable vote IDs, durable delivery acknowledgements, receipt-release acknowledgements, and restart retries use the existing proxy protocol. A full deferred inbox is not acknowledged, so the proxy retains and retries the occurrence.
 
 NeoForge cannot execute delegated backend broadcasts. Envelopes with `vote.broadcast=true` are rejected before retention, accounting, and acknowledgement; the proxy keeps its durable delivery instead of treating an omitted broadcast as complete. `ProxyBroadcast.Enabled: false` delegates broadcasts to backends and therefore does not disable this requirement. For new votes, configure proxy broadcast routing to exclude the NeoForge backend (for example `ProxyBroadcast.Enabled: true`, `Scope.Mode: ALL_EXCEPT`, and `Scope.Servers: [neoforge]`, using its canonical backend name). Already retained proxy envelopes preserve their original broadcast flag and remain unacknowledged until that side effect can be supported or explicitly reconciled; changing configuration does not rewrite them. Backend-local `VoteBroadcast` settings remain subject to the unsupported-feature limits described below.
 
@@ -94,5 +98,6 @@ not at the earlier release request; pending occurrences never expire on that
 timer. Capacity exhaustion retains pending work and prevents effect execution.
 A release racing an active claim is retried after that claim completes or closes.
 Existing pending v1/v2/v3 rows remain readable; release-requested rows use v4
-within the existing storage column. No configuration or SQL schema change is
-required. The external-action uncertainty/quarantine boundary remains unchanged.
+and votes carrying proxy totals use v5 within the existing storage column. The
+`ProxyTotalsOrder` column is added automatically. No configuration or manual SQL
+change is required. The external-action uncertainty/quarantine boundary remains unchanged.

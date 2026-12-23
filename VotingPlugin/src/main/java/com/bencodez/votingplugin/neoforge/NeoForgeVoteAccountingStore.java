@@ -37,6 +37,8 @@ public final class NeoForgeVoteAccountingStore {
     static final String WEEKLY_TOTAL = "WeeklyTotal";
     static final String POINTS = "Points";
     static final String LAST_VOTES = "LastVotes";
+    /** Vote time and all-time total of the newest imported proxy totals. */
+    static final String PROXY_TOTALS_ORDER = "ProxyTotalsOrder";
 
     private final SqlUserBackend backend;
     private final NeoForgeVoteConfiguration configuration;
@@ -50,7 +52,8 @@ public final class NeoForgeVoteAccountingStore {
         return List.of(new UserDataKeyString(PLAYER_NAME).setColumnType("VARCHAR(30)"),
                 new UserDataKeyInt(ALL_TIME_TOTAL), new UserDataKeyInt(MONTH_TOTAL),
                 new UserDataKeyInt(DAILY_TOTAL), new UserDataKeyInt(WEEKLY_TOTAL),
-                new UserDataKeyInt(POINTS), new UserDataKeyString(LAST_VOTES));
+                new UserDataKeyInt(POINTS), new UserDataKeyString(LAST_VOTES),
+                new UserDataKeyString(PROXY_TOTALS_ORDER).setColumnType("VARCHAR(40)"));
     }
 
     /**
@@ -160,6 +163,18 @@ public final class NeoForgeVoteAccountingStore {
             points = decision.pointLimit();
         }
         HashMap<String, DataValue> updates = new HashMap<>();
+        NeoForgeProxyTotals proxyTotals = decision.proxyTotals();
+        // A vote replayed late must not put back totals older than those already imported.
+        if (proxyTotals != null
+                && isNewer(vote.voteTime(), proxyTotals.allTime(), current.string(PROXY_TOTALS_ORDER))) {
+            allTimeTotal = proxyTotals.allTime();
+            monthTotal = proxyTotals.month();
+            dailyTotal = proxyTotals.daily();
+            weeklyTotal = proxyTotals.weekly();
+            points = proxyTotals.points();
+            updates.put(PROXY_TOTALS_ORDER,
+                    new DataValueString(vote.voteTime() + "|" + proxyTotals.allTime()));
+        }
         updates.put(PLAYER_NAME, new DataValueString(identity.playerName()));
         updates.put(ALL_TIME_TOTAL, new DataValueInt(allTimeTotal));
         updates.put(MONTH_TOTAL, new DataValueInt(monthTotal));
@@ -169,6 +184,19 @@ public final class NeoForgeVoteAccountingStore {
         updates.put(LAST_VOTES, new DataValueString(serializeLastVotes(lastVotes)));
         return new PreparedAccounting(new NeoForgeVoteAccount(identity.uuid(), identity.playerName(),
                 allTimeTotal, monthTotal, dailyTotal, weeklyTotal, points, lastVotes), updates);
+    }
+
+    private static boolean isNewer(long voteTime, int allTimeTotal, String importedOrder) {
+        if (importedOrder == null || importedOrder.isEmpty()) return true;
+        String[] fields = importedOrder.split("\\|", -1);
+        try {
+            if (fields.length != 2) throw new NumberFormatException("Unexpected field count");
+            long importedTime = Long.parseLong(fields[0]);
+            return voteTime > importedTime
+                    || voteTime == importedTime && allTimeTotal > Integer.parseInt(fields[1]);
+        } catch (NumberFormatException malformed) {
+            return true;
+        }
     }
 
     private static void replaceLastVote(LinkedHashMap<String, Long> votes, String siteKey, long voteTime) {
