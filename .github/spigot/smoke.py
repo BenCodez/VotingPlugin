@@ -59,6 +59,7 @@ class Console:
                 self.process.send_signal(signal.SIGSTOP)
                 os.waitid(os.P_PID, self.process.pid, os.WSTOPPED)
                 if not any(journal.glob("*.running")):
+                    self.process.kill()
                     break
             except BaseException:
                 # Never leave a frozen JVM for the normal shutdown path.
