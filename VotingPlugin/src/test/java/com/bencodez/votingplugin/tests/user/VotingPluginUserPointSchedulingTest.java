@@ -378,6 +378,51 @@ class VotingPluginUserPointSchedulingTest {
 	}
 
 	@Test
+	void sqliteVoteCapsTheEventAdjustedBalanceBeforeTheOnlyWrite() throws Exception {
+		PointFixture fixture = pointFixture();
+		when(fixture.plugin.getStorageType()).thenReturn(UserStorage.SQLITE);
+		when(fixture.plugin.getConfigFile().getPointsOnVote()).thenReturn(1);
+		when(fixture.plugin.getConfigFile().getLimitVotePoints()).thenReturn(7);
+		doReturn(3).when(fixture.user).getPoints();
+		doNothing().when(fixture.user).setPoints(anyInt(), eq(false));
+		PluginManager manager = mock(PluginManager.class);
+		doAnswer(invocation -> {
+			invocation.<PlayerReceivePointsEvent>getArgument(0).setPoints(5);
+			return null;
+		}).when(manager).callEvent(any(PlayerReceivePointsEvent.class));
+		try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+			bukkit.when(Bukkit::getPluginManager).thenReturn(manager);
+			fixture.user.addPoints();
+		}
+		verify(manager).callEvent(any(PlayerReceivePointsEvent.class));
+		verify(fixture.user).getPoints();
+		verify(fixture.user).setPoints(7, false);
+		verify(fixture.user, never()).setPoints(8, false);
+		verify(fixture.user, never()).setPoints(anyInt());
+	}
+
+	@Test
+	void cancelledSqliteVoteStillEnforcesALoweredCap() throws Exception {
+		PointFixture fixture = pointFixture();
+		when(fixture.plugin.getStorageType()).thenReturn(UserStorage.SQLITE);
+		when(fixture.plugin.getConfigFile().getPointsOnVote()).thenReturn(5);
+		when(fixture.plugin.getConfigFile().getLimitVotePoints()).thenReturn(7);
+		doReturn(9).when(fixture.user).getPoints();
+		doNothing().when(fixture.user).setPoints(anyInt());
+		PluginManager manager = mock(PluginManager.class);
+		doAnswer(invocation -> {
+			invocation.<PlayerReceivePointsEvent>getArgument(0).setCancelled(true);
+			return null;
+		}).when(manager).callEvent(any(PlayerReceivePointsEvent.class));
+		try (MockedStatic<Bukkit> bukkit = mockStatic(Bukkit.class)) {
+			bukkit.when(Bukkit::getPluginManager).thenReturn(manager);
+			fixture.user.addPoints();
+		}
+		verify(fixture.user).setPoints(7);
+		verify(fixture.user, never()).setPoints(anyInt(), eq(false));
+	}
+
+	@Test
 	void votePointAwardCombinesSharedAdditionAndCapInOnePersistenceTask() throws Exception {
 		PointFixture fixture = pointFixture();
 		UserDataCache cache = mock(UserDataCache.class);

@@ -223,6 +223,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		SharedMysqlPointMutator sharedPoints = new SharedMysqlPointMutator(plugin);
 		boolean mysqlPoints = sharedPoints.usesMysqlPointMutations();
 		int limit = plugin.getConfigFile().getLimitVotePoints();
+		if (!mysqlPoints && points != 0 && limit > 0) {
+			addCappedLocalVotePoints(points, limit);
+			return;
+		}
 		if (mysqlPoints && points != 0 && limit > 0) {
 			// Keep the receive hook semantics of addPoints(int, boolean), while
 			// accepting the addition and upper bound as one persistence task.
@@ -248,6 +252,20 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 				setPoints(limit);
 			}
 		}
+	}
+
+	// A cache read after setPoints can still see the old balance. Never publish
+	// the uncapped value while waiting for that write to become visible.
+	private synchronized void addCappedLocalVotePoints(int points, int limit) {
+		PlayerReceivePointsEvent event = new PlayerReceivePointsEvent(this, points);
+		Bukkit.getPluginManager().callEvent(event);
+		int balance = getPoints();
+		if (event.isCancelled()) {
+			if (balance > limit) setPoints(limit);
+			return;
+		}
+		long total = (long) balance + event.getPoints();
+		setPoints((int) Math.max(Integer.MIN_VALUE, Math.min(total, limit)), false);
 	}
 
 	/**
@@ -2046,6 +2064,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param path  the path to the reward configuration
 	 */
 	public void giveDailyTopVoterAward(int place, String path) {
+		giveDailyTopVoterAward(place, path, null);
+	}
+
+	public void giveDailyTopVoterAward(int place, String path, Integer archivedVotes) {
 		SpecialRewardType type = SpecialRewardType.TOPVOTER;
 		type.setType("Daily");
 		type.setAmount(1);
@@ -2057,7 +2079,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		}
 		new RewardBuilder(plugin.getSpecialRewardsConfig().getData(),
 				plugin.getSpecialRewardsConfig().getDailyAwardRewardsPath(path)).withPlaceHolder("place", "" + place)
-				.withPlaceHolder("topvoter", "Daily").withPlaceHolder("votes", "" + getTotal(TopVoter.Daily))
+				.withPlaceHolder("topvoter", "Daily").withPlaceHolder("votes", "" + (archivedVotes == null ? getTotal(TopVoter.Daily) : archivedVotes))
 				.setOnline(isOnline()).send(this);
 	}
 
@@ -2068,6 +2090,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param path  the path to the reward configuration
 	 */
 	public void giveMonthlyTopVoterAward(int place, String path) {
+		giveMonthlyTopVoterAward(place, path, null);
+	}
+
+	public void giveMonthlyTopVoterAward(int place, String path, Integer archivedVotes) {
 		SpecialRewardType type = SpecialRewardType.TOPVOTER;
 		type.setType("Monthly");
 		type.setAmount(1);
@@ -2079,7 +2105,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		}
 		new RewardBuilder(plugin.getSpecialRewardsConfig().getData(),
 				plugin.getSpecialRewardsConfig().getMonthlyAwardRewardsPath(path)).withPlaceHolder("place", "" + place)
-				.withPlaceHolder("topvoter", "Monthly").withPlaceHolder("votes", "" + getTotal(TopVoter.Monthly))
+				.withPlaceHolder("topvoter", "Monthly").withPlaceHolder("votes", "" + (archivedVotes == null ? getTotal(TopVoter.Monthly) : archivedVotes))
 				.setOnline(isOnline()).send(this);
 	}
 
@@ -2090,6 +2116,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param path  the path to the reward configuration
 	 */
 	public void giveWeeklyTopVoterAward(int place, String path) {
+		giveWeeklyTopVoterAward(place, path, null);
+	}
+
+	public void giveWeeklyTopVoterAward(int place, String path, Integer archivedVotes) {
 		SpecialRewardType type = SpecialRewardType.TOPVOTER;
 		type.setType("Weekly");
 		type.setAmount(1);
@@ -2101,7 +2131,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		}
 		new RewardBuilder(plugin.getSpecialRewardsConfig().getData(),
 				plugin.getSpecialRewardsConfig().getWeeklyAwardRewardsPath(path)).withPlaceHolder("place", "" + place)
-				.withPlaceHolder("topvoter", "Weekly").withPlaceHolder("votes", "" + getTotal(TopVoter.Weekly))
+				.withPlaceHolder("topvoter", "Weekly").withPlaceHolder("votes", "" + (archivedVotes == null ? getTotal(TopVoter.Weekly) : archivedVotes))
 				.setOnline(isOnline()).send(this);
 	}
 
@@ -2362,7 +2392,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 				beforeRewardEffects.run();
 				throw new IllegalStateException("Earlier offline-vote rewards require reconciliation for " + uuid);
 			}
-			ArrayList<String> offlineVotes = getOfflineVotes();
+			ArrayList<String> offlineVotes = new ArrayList<>(getOfflineVotes());
 			if (offlineVotes.isEmpty()) {
 				confirmed.complete(null);
 				return confirmed;
@@ -2373,7 +2403,8 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 			CompletionStage<Void> rewards = plugin.getRewardHandler().giveRewardAsync(this,
 					plugin.getSpecialRewardsConfig().getData(),
 					plugin.getSpecialRewardsConfig().getAnySiteRewardsPath(),
-					new RewardOptions().setOnline(false));
+					new RewardOptions().setOnline(false)
+							.addPlaceholder("votes", Integer.toString(offlineVotes.size())));
 			if (rewards == null) throw new IllegalStateException("Missing offline reward completion");
 			for (String name : offlineVotes) {
 				VoteSite site = plugin.getVoteSiteManager().resolveVoteSite(name, true);
@@ -2676,7 +2707,8 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 */
 	public void sendVoteEffects(boolean online) {
 		plugin.getRewardHandler().giveReward(this, plugin.getSpecialRewardsConfig().getData(),
-				plugin.getSpecialRewardsConfig().getAnySiteRewardsPath(), new RewardOptions().setOnline(online));
+				plugin.getSpecialRewardsConfig().getAnySiteRewardsPath(),
+				new RewardOptions().setOnline(online).addPlaceholder("votes", "1"));
 	}
 
 	/**

@@ -18,6 +18,8 @@ import lombok.Setter;
  */
 public class VoteTimeQueue {
 	private static final String MULTI_PROXY_RETIRED_PREFIX = "retired:";
+	private static final String DELAY_REJECTION_KEY =
+			com.bencodez.votingplugin.proxy.VotingPluginWire.REWARD_QUEUE_METADATA_PREFIX + "delay-rejected";
 	@Getter
 	@Setter
 	private String name;
@@ -283,6 +285,25 @@ public class VoteTimeQueue {
 	public void setWasOnline(boolean wasOnline) {
 		this.wasOnline = wasOnline;
 		this.wasOnlineKnown = true;
+	}
+
+	/** A rejected occurrence owns only its notification, never vote totals or rewards. */
+	public boolean isDelayRejected() {
+		return voteId != null && voteId.toString().equals(getHttpBroadcastDeliveryId(DELAY_REJECTION_KEY));
+	}
+
+	/** Stores the stable rejection decision in the existing durable queue metadata. */
+	public void markDelayRejected() {
+		if (voteId == null) throw new IllegalStateException("Delay rejection requires a stable vote ID");
+		setHttpBroadcastDeliveryId(DELAY_REJECTION_KEY, voteId.toString());
+		clearRejectedBroadcastIds();
+		deliveryStateDirty = true;
+	}
+
+	/** Removes only ordinary broadcast work from a notification-only row. */
+	public boolean clearRejectedBroadcastIds() {
+		return isDelayRejected() && httpBroadcastDeliveryIds.keySet().removeIf(key -> !key.startsWith(
+				com.bencodez.votingplugin.proxy.VotingPluginWire.REWARD_QUEUE_METADATA_PREFIX));
 	}
 
 	/** Stores an authoritative upstream delay-validation decision. */

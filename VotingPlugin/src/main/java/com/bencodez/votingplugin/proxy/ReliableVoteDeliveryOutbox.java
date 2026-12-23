@@ -21,6 +21,12 @@ import com.bencodez.votingplugin.util.DurableFiles;
 /** Durable proxy outbox for reward-bearing votes awaiting backend completion. */
 final class ReliableVoteDeliveryOutbox {
 	static final int MAX_ENTRIES = 4096;
+	/**
+	 * Reward entries one backend may hold. A backend that never acknowledges (offline, or a
+	 * plugin-messaging backend nobody joins) must not take the whole reward allowance and block
+	 * delivery to every other backend.
+	 */
+	static final int MAX_ENTRIES_PER_SERVER = MAX_ENTRIES / 4;
 	static final int MAX_UPDATE_ENTRIES = 1024;
 	static final int MAX_DEFERRED_UPDATE_ENTRIES = 4096;
 	private static final long MAX_FILE_BYTES = 16L * 1024L * 1024L;
@@ -74,6 +80,7 @@ final class ReliableVoteDeliveryOutbox {
         long deferredCount = entries.values().stream().filter(Entry::deferredUpdate).count();
         if (deferred ? !update || deferredCount >= MAX_DEFERRED_UPDATE_ENTRIES
                 : update ? readyUpdates() >= MAX_UPDATE_ENTRIES : entries.size() - updates >= MAX_ENTRIES) return false;
+        if (!deferred && !update && rewardEntries(server) >= MAX_ENTRIES_PER_SERVER) return false;
         String record = addRecord(server, envelope, deferred);
         Entry entry = new Entry(server, envelope, false, false, false, deferred);
         long remainingReserve = terminalRecordReserve() + terminalRecordReserve(entry);
@@ -81,6 +88,12 @@ final class ReliableVoteDeliveryOutbox {
         entries.put(key, entry);
         journalRecords++;
         return true;
+    }
+
+    private long rewardEntries(String server) {
+        String target = normalized(server);
+        return entries.values().stream().filter(entry -> !VotingPluginWire.SUB_VOTE_UPDATE.equals(entry.envelope().getSubChannel())
+                && normalized(entry.server()).equals(target)).count();
     }
 
     private long readyUpdates() {
