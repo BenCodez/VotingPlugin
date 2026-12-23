@@ -133,8 +133,10 @@ final class NeoForgeRedisConnection implements NeoForgeProxyRedisService.Connect
     @Override public void publish(String channel, JsonEnvelope envelope) {
         if (!open.get()) throw new IllegalStateException("Redis transport is closed");
         try (Jedis publisher = publishers.getResource()) {
-            publisher.publish(channel.getBytes(StandardCharsets.UTF_8),
+            long receivers = publisher.publish(channel.getBytes(StandardCharsets.UTF_8),
                     JsonEnvelopeCodec.encode(envelope).getBytes(StandardCharsets.UTF_8));
+            // Redis drops messages nobody is subscribed to, so presence must be announced again later.
+            if (receivers == 0) throw new IllegalStateException("No proxy is subscribed to Redis");
         }
     }
 

@@ -38,6 +38,8 @@ final class NeoForgeProxyMessageService implements AutoCloseable {
     private final Map<UUID, BackendPlayerPresenceSession> sessions = new ConcurrentHashMap<>();
     private final AtomicBoolean open = new AtomicBoolean(true);
     private final AtomicBoolean presenceDirty = new AtomicBoolean();
+    /** Logs one warning per outage; heartbeats keep retrying while the proxy is away. */
+    private final AtomicBoolean sendWarningLogged = new AtomicBoolean();
     private final AtomicBoolean broadcastWarningLogged = new AtomicBoolean();
     private final AtomicBoolean missingTotalsWarningLogged = new AtomicBoolean();
     private final Object presenceLock = new Object();
@@ -293,7 +295,7 @@ final class NeoForgeProxyMessageService implements AutoCloseable {
                         sendNow(queued);
                     } catch (RuntimeException failure) {
                         if (presence) presenceDirty.set(true);
-                        LOGGER.warning("Proxy send failed: " + failure.getClass().getSimpleName());
+                        warnSendFailed("Proxy send failed", failure);
                     } finally {
                         recoverPresenceIfDrained();
                     }
@@ -317,8 +319,13 @@ final class NeoForgeProxyMessageService implements AutoCloseable {
             }
         } catch (RuntimeException failure) {
             presenceDirty.set(true);
-            LOGGER.warning("Presence recovery send failed: " + failure.getClass().getSimpleName());
+            warnSendFailed("Presence recovery send failed", failure);
         }
+    }
+
+    private void warnSendFailed(String problem, RuntimeException failure) {
+        if (sendWarningLogged.compareAndSet(false, true))
+            LOGGER.warning(problem + ", retrying: " + failure.getClass().getSimpleName());
     }
 
     private static boolean isPresenceEnvelope(JsonEnvelope envelope) {
@@ -332,6 +339,7 @@ final class NeoForgeProxyMessageService implements AutoCloseable {
     private void sendNow(JsonEnvelope envelope) {
         synchronized (sendLock) {
             outbound.accept(envelope);
+            sendWarningLogged.set(false);
         }
     }
 

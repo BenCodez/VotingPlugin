@@ -413,7 +413,7 @@ class NeoForgeProxySocketServiceTest {
     }
 
     @Test
-    void managedTotalsSurviveRestartReleaseAndFence() throws IOException {
+    void managedTotalsSurviveRestartReleaseAndFence() throws Exception {
         UUID playerId = UUID.randomUUID();
         UUID voteId = UUID.randomUUID();
         try (NeoForgeRuntime runtime = NeoForgeRuntimeAccess.start(directory)) {
@@ -436,6 +436,17 @@ class NeoForgeProxySocketServiceTest {
             assertTrue(retained.quarantined());
             assertTrue(retained.releaseRequested());
             assertEquals(new NeoForgeProxyTotals(50, 20, 7, 2, 31, 900), retained.accountingDecision().proxyTotals());
+        }
+        // Rows written before revisions existed must stay readable.
+        try (var database = java.sql.DriverManager.getConnection("jdbc:sqlite:" + directory.resolve("VotingPlugin.db"));
+                var statement = database.createStatement()) {
+            assertEquals(1, statement.executeUpdate("UPDATE VotingPlugin_NeoForgeUsers SET DeferredVotes = "
+                    + "substr(DeferredVotes, 1, length(DeferredVotes) - 4) WHERE DeferredVotes LIKE '%|900'"));
+        }
+        try (NeoForgeRuntime runtime = NeoForgeRuntimeAccess.start(directory)) {
+            NeoForgeDeferredVote retained = runtime.deferredVotes().pending(playerId).get(0);
+            assertTrue(retained.quarantined());
+            assertEquals(new NeoForgeProxyTotals(50, 20, 7, 2, 31, 0), retained.accountingDecision().proxyTotals());
         }
     }
 

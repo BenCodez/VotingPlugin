@@ -55,6 +55,8 @@ BungeeManageTotals: true
 
 Keep the proxy's `BungeeManageTotals: true`, which is its default and the recommended setting. The proxy then counts each vote once and NeoForge copies the resulting all-time, monthly, weekly, daily and point totals into its own SQLite storage when the vote completes. These totals replace the local values, including any counted while the setting was `false`. A vote completed late never restores older totals. Each vote carries the totals from the moment the proxy counted it. NeoForge therefore learns about a reset, spent points or votes handled by other backends only when it completes a vote the proxy counted after that change. Until then, completing an earlier vote can still import the older values.
 
+Update every proxy that sends votes to the same NeoForge server together. Older proxies do not record the order in which they counted votes, so NeoForge uses the vote time for them. While old and new proxies are mixed, a vote from an older proxy can complete without updating the totals until a later vote does.
+
 `BungeeManageTotals: false` also works. NeoForge then adds each vote to its own totals using its `Config.yml` settings, and those totals are not shared with other servers.
 
 Let the proxy deliver its cached votes before changing `BungeeManageTotals`. Cached votes intentionally use the setting active at delivery, not the one they were cast under, so that one mode applies to every delivery. After switching to `true`, votes cached under `false` carry no totals, so NeoForge leaves them unacknowledged on the proxy until the setting is changed back. After switching to `false`, NeoForge counts votes cached under `true` itself, in addition to any proxy totals that already include them.

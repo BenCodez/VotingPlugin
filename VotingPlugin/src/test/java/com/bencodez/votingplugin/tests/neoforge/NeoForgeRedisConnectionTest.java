@@ -37,6 +37,7 @@ class NeoForgeRedisConnectionTest {
         Jedis subscriber = mock(Jedis.class);
         Jedis publisher = mock(Jedis.class);
         when(pool.getResource()).thenReturn(publisher);
+        when(publisher.publish(any(byte[].class), any(byte[].class))).thenReturn(1L);
         var callback = new AtomicReference<BinaryJedisPubSub>();
         var release = new CountDownLatch(1);
         prepareSubscriber(subscriber, callback, release);
@@ -75,6 +76,24 @@ class NeoForgeRedisConnectionTest {
         assertEquals(1, received.size());
         verify(subscriber, times(1)).close();
         verify(pool, times(1)).close();
+    }
+
+    @Test void publicationWithoutASubscribedProxyIsAFailedSend() {
+        JedisPool pool = mock(JedisPool.class);
+        Jedis publisher = mock(Jedis.class);
+        when(pool.getResource()).thenReturn(publisher);
+        when(publisher.publish(any(byte[].class), any(byte[].class))).thenReturn(0L, 1L);
+        Object connection = create(pool, () -> mock(Jedis.class), () -> { });
+        JsonEnvelope envelope = JsonEnvelope.builder("fixture").build();
+        String[] signature = {"String", "JsonEnvelope"};
+        try {
+            assertThrows(IllegalStateException.class,
+                    () -> call(connection, "publish", signature, "fixture/VotingPlugin", envelope));
+            assertDoesNotThrow(() -> call(connection, "publish", signature, "fixture/VotingPlugin", envelope));
+            verify(publisher, times(2)).close();
+        } finally {
+            close(connection);
+        }
     }
 
     @Test void subscribedDisconnectClosesItsClientAndResubscribesBeforeRefreshingPresence() throws Exception {

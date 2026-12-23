@@ -702,7 +702,8 @@ public final class NeoForgeDeferredVoteStore {
             boolean legacy = fields.length == 9 && VERSION.equals(fields[0]);
             boolean versionTwo = fields.length == 15 && PENDING_VERSION.equals(fields[0]);
             boolean versionFour = fields.length == 18 && RELEASE_REQUESTED_PENDING_VERSION.equals(fields[0]);
-            boolean versionFive = fields.length == 24 && PROXY_TOTALS_PENDING_VERSION.equals(fields[0]);
+            boolean versionFive = (fields.length == 23 || fields.length == 24)
+                    && PROXY_TOTALS_PENDING_VERSION.equals(fields[0]);
             boolean versionThree = (fields.length == 17 && QUARANTINED_PENDING_VERSION.equals(fields[0]))
                     || versionFour || versionFive;
             if (!legacy && !versionTwo && !versionThree) {
@@ -716,7 +717,9 @@ public final class NeoForgeDeferredVoteStore {
                     throw new IllegalArgumentException("Missing accounting for proxy totals");
                 NeoForgeProxyTotals totals = !versionFive ? null : new NeoForgeProxyTotals(
                         Integer.parseInt(fields[18]), Integer.parseInt(fields[19]), Integer.parseInt(fields[20]),
-                        Integer.parseInt(fields[21]), Integer.parseInt(fields[22]), Long.parseLong(fields[23]));
+                        Integer.parseInt(fields[21]), Integer.parseInt(fields[22]),
+                        // Early v5 rows have no revision and are ordered by vote time.
+                        fields.length == 24 ? Long.parseLong(fields[23]) : 0L);
                 int decisionOffset = versionThree ? 11 : 9;
                 NeoForgeVoteAccountingDecision decision = !hasDecision ? null
                         : new NeoForgeVoteAccountingDecision(Integer.parseInt(fields[decisionOffset]),
