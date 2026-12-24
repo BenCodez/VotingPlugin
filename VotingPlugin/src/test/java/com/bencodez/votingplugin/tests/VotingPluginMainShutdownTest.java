@@ -368,6 +368,16 @@ class VotingPluginMainShutdownTest {
 
     @Test
     void rejectedMysqlStartupRetainsItsCauseAndFullDisableCleansEarlyResources() throws Exception {
+        assertRejectedStartup(RejectingDriver.class, 1045, "28000", "controlled authentication rejection");
+    }
+
+    @Test
+    void mysql1040TooManyConnectionsRetainsItsCauseAndAllowsRepeatedDisable() throws Exception {
+        assertRejectedStartup(TooManyConnectionsDriver.class, 1040, "08004", "Too many connections");
+    }
+
+    private void assertRejectedStartup(Class<? extends java.sql.Driver> driver, int code, String state,
+            String message) throws Exception {
         VotingPluginMain plugin = mock(VotingPluginMain.class, CALLS_REAL_METHODS);
         var options = mock(com.bencodez.advancedcore.AdvancedCoreConfigOptions.class,
                 org.mockito.Mockito.RETURNS_DEEP_STUBS);
@@ -388,15 +398,17 @@ class VotingPluginMainShutdownTest {
         configuration.set("Username", "fixture"); configuration.set("Password", "fixture");
         configuration.set("Database", "fixture"); configuration.set("MaxConnections", 1);
         configuration.set("ConnectionTimeout", 1000); configuration.set("MinimumIdle", 0);
-        configuration.set("Driver", RejectingDriver.class.getName());
+        configuration.set("Driver", driver.getName());
         configuration.set("Debug", true);
         try {
             IllegalStateException failure = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
                     () -> new com.bencodez.advancedcore.api.user.userstorage.mysql.MySQL(plugin, "Users", configuration));
             Throwable original = failure;
             while (original.getCause() != null) original = original.getCause();
-            org.junit.jupiter.api.Assertions.assertInstanceOf(java.sql.SQLException.class, original);
-            org.junit.jupiter.api.Assertions.assertEquals("controlled authentication rejection", original.getMessage());
+            java.sql.SQLException sql = org.junit.jupiter.api.Assertions.assertInstanceOf(java.sql.SQLException.class, original);
+            org.junit.jupiter.api.Assertions.assertEquals(code, sql.getErrorCode());
+            org.junit.jupiter.api.Assertions.assertEquals(state, sql.getSQLState());
+            org.junit.jupiter.api.Assertions.assertEquals(message, sql.getMessage());
             assertNull(plugin.getMysql(), "rejected constructor must not publish storage");
             assertDoesNotThrow(plugin::onDisable);
             org.junit.jupiter.api.Assertions.assertTrue(coreTimer.isTerminated());
@@ -543,7 +555,14 @@ class VotingPluginMainShutdownTest {
         return failure;
     }
 
-    public static final class RejectingDriver implements java.sql.Driver {
+    public static final class TooManyConnectionsDriver extends RejectingDriver {
+        @Override
+        public java.sql.Connection connect(String url, java.util.Properties properties) throws java.sql.SQLException {
+            throw new java.sql.SQLNonTransientConnectionException("Too many connections", "08004", 1040);
+        }
+    }
+
+    public static class RejectingDriver implements java.sql.Driver {
         public java.sql.Connection connect(String url, java.util.Properties properties) throws java.sql.SQLException {
             throw new java.sql.SQLException("controlled authentication rejection", "28000", 1045);
         }
