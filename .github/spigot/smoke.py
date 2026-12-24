@@ -46,11 +46,29 @@ class Console:
         self.partial = ""
         self.recovery_seen = False
 
-    def simulate_outage(self):
+    def simulate_outage(self, journal=None):
         # Graceful shutdown advertises BackendStopped and prevents a new
         # vote from reaching the HTTP queue. Stop only this disposable JVM.
         if self.process.poll() is not None:
             raise RuntimeError("Backend exited before the simulated outage")
+        # A delivery killed while its callback is RUNNING is never replayed or
+        # acknowledged, by design. Freeze the JVM and kill it between deliveries.
+        deadline = time.monotonic() + 30
+        while journal:
+            try:
+                self.process.send_signal(signal.SIGSTOP)
+                os.waitid(os.P_PID, self.process.pid, os.WSTOPPED)
+                if not any(journal.glob("*.running")):
+                    self.process.kill()
+                    break
+            except BaseException:
+                # Never leave a frozen JVM for the normal shutdown path.
+                self.process.send_signal(signal.SIGCONT)
+                raise
+            self.process.send_signal(signal.SIGCONT)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("A delivery stayed RUNNING before the simulated outage")
+            time.sleep(.05)
         self.process.kill()
         if self.process.wait(timeout=30) != -signal.SIGKILL:
             raise RuntimeError("Unexpected backend exit during outage")
@@ -260,8 +278,10 @@ def queued_vote(directory, vote_id):
     return None
 
 
-def queue_recovery_vote(proxy, backends, directory):
-    backends[1].simulate_outage()
+def queue_recovery_vote(proxy, backends, directory, journal):
+    if not journal.is_dir():
+        raise AssertionError("Beta has no inbound delivery journal")
+    backends[1].simulate_outage(journal)
     vote_id = str(uuid.uuid4())
     proxy.send(f"votingpluginproxy vote {RECOVERY_PLAYER} FirstSite {vote_id}")
     proxy.expect(f"Vote sent for {RECOVERY_PLAYER} on FirstSite")
@@ -277,7 +297,19 @@ def queue_recovery_vote(proxy, backends, directory):
     raise TimeoutError("HTTP recovery vote never reached beta's durable queue")
 
 
-def check_recovery(pending):
+def describe_delivery(path, journals):
+    """Name a stuck delivery and its backend state without printing its fields."""
+    delivery_id = str(uuid.UUID(path.stem[-36:]))
+    try:
+        record = json.loads(path.read_bytes())
+        kind = json.loads(base64.urlsafe_b64decode(record["payload"] + "=="))["t"]
+    except (OSError, ValueError, KeyError):
+        kind = "unreadable"
+    states = [entry.suffix[1:] for entry in journals[path.parent.name].glob(delivery_id + ".*")]
+    return f"{path.parent.name} {kind} {delivery_id} {states or 'not received'}"
+
+
+def check_recovery(pending, journals):
     if not pending:
         raise AssertionError("HTTP recovery requires a nonempty queue")
     # An in-flight file can be renamed to a sequenced file during recovery.
@@ -286,7 +318,9 @@ def check_recovery(pending):
     ids = {(path.parent, str(uuid.UUID(path.stem[-36:]))) for path in pending}
     while any(any(directory.glob(f"*{delivery_id}.json")) for directory, delivery_id in ids):
         if time.monotonic() >= deadline:
-            raise TimeoutError("HTTP deliveries from the previous boot remain unacknowledged")
+            stuck = [describe_delivery(path, journals) for directory, delivery_id in ids
+                     for path in directory.glob(f"*{delivery_id}.json")]
+            raise TimeoutError(f"HTTP deliveries from the previous boot remain unacknowledged: {stuck}")
         time.sleep(.25)
     print("HTTP deliveries cleared after restart:", len(pending))
 
@@ -375,6 +409,7 @@ def network(suite, method):
     outgoing = data / "http/outgoing-v1"
     recovery = None
     launches = {}
+    journals = {}
     completed = []
     if method == "PLUGINMESSAGING":
         subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
@@ -439,6 +474,7 @@ def network(suite, method):
                             first["Rewards"] = {"Commands": ["say CI-" + name]}
                             write(path, sites)
                     launches[name] = backend, launch
+                    journals[name] = backend / "http/http-transport-inbound-deliveries"
                 backend, launch = launches[name]
                 ready = "VotingPlugin NeoForge started.*proxy (?:delivery active|transport initialized)" if is_mod else r"Done \("
                 proc = stack.enter_context(server(target, launch, ready, private=True))
@@ -459,7 +495,7 @@ def network(suite, method):
             proxy.expect("Usage: vote <player> <site>")
             if index == 2:
                 if private:
-                    check_recovery(pending)
+                    check_recovery(pending, journals)
                     if not backends[1].recovery_seen:
                         backends[1].expect(RECOVERY_WIRE)
                     for backend in backends:
@@ -498,7 +534,7 @@ def network(suite, method):
                 neo_receipt(mod_data, vote_id, index)
                 completed.append(vote_id)
             if private and index == 1:
-                recovery = queue_recovery_vote(proxy, backends, outgoing / "beta")
+                recovery = queue_recovery_vote(proxy, backends, outgoing / "beta", journals["beta"])
             if index == 2 and method == "PLUGINMESSAGING":
                 # Send a vote to an online player, then confirm the same account
                 # and balance from the destination after a real proxy transfer.
