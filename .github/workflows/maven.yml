@@ -104,6 +104,40 @@ jobs:
           sha256sum VotingPlugin.jar
           "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" "${{ matrix.suite }}"
 
+      - name: Test SQL startup recovery on Paper and Folia
+        if: matrix.suite == 'standalone'
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
+          RECOVERY_RUNNER: ${{ runner.environment }}
+          CORE_REV: 96bde482e291705b2098f7cb5899fa0967264368
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/recovery"
+          cd "$RUNNER_TEMP/recovery"
+          if unzip -Z1 "$RUNNER_TEMP/vp/VotingPlugin.jar" | grep -Fx 'com/bencodez/votingplugin/advancedcore/SqlStartupRecovery.class'; then
+            cp "$RUNNER_TEMP/vp/VotingPlugin.jar" .
+          elif [[ "$GITHUB_HEAD_REF" == "feature/mysql-startup-recovery" ]]; then
+            # Validate AdvancedCore #406 before its snapshot is published. Never replace the build artifact.
+            mkdir core
+            curl -fsSL --retry 3 "https://codeload.github.com/BenCodez/AdvancedCore/tar.gz/$CORE_REV" | tar -xz -C core --strip-components=1
+            cp -r "$GITHUB_WORKSPACE/VotingPlugin" .
+            cat > pom.xml <<'POM'
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>test</groupId><artifactId>paired-startup</artifactId><version>1</version>
+            <packaging>pom</packaging>
+            <modules><module>core/AdvancedCore</module><module>VotingPlugin</module></modules>
+          </project>
+          POM
+            JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH" mvn -B -DskipTests package
+            cp VotingPlugin/target/VotingPlugin.jar .
+          else
+            echo "SQL startup recovery requires the AdvancedCore snapshot containing #406"
+            exit 1
+          fi
+          sha256sum VotingPlugin.jar
+          "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" sql-recovery
+
       # Keep the ordinary artifact and socket checks independent of the optional transports.
       - name: Test signed NeoForge transports with a disposable build
         if: matrix.suite == 'neoforge' && (github.event.pull_request.number == 1803 || hashFiles('VotingPlugin/src/main/java/com/bencodez/votingplugin/neoforge/NeoForgeProxyBrokerService.java') != '')

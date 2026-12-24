@@ -849,6 +849,10 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 
 	@Override
 	public void onPostLoad() {
+		if (waitingForUserStorage && getMysql() == null) {
+			throw new IllegalStateException("Cannot start vote listeners without SQL user storage");
+		}
+		waitingForUserStorage = false;
         loadVoteTimer();
         checkVotifier();
         registerEarlyVotifierIngress();
@@ -2154,6 +2158,17 @@ public class VotingPluginMain extends AdvancedCorePlugin {
         timeQueueHandler = null;
     }
 
+	// Bukkit routes declared commands here until the normal executors are registered.
+	private volatile boolean waitingForUserStorage;
+
+	@Override
+	public boolean onCommand(org.bukkit.command.CommandSender sender, org.bukkit.command.Command command,
+			String label, String[] args) {
+		if (!waitingForUserStorage) return super.onCommand(sender, command, label, args);
+		sender.sendMessage("VotingPlugin is waiting for its user database. Please try again later.");
+		return true;
+	}
+
 	@Override
 	public void onPreLoad() {
         resetDateVoteIngressForEnable();
@@ -2163,6 +2178,7 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 		signShutdownPublication = null;
 
 		setupFiles();
+		waitingForUserStorage = configFile.isSqlStartupRecoveryEnabled();
 		if ("SQLITE".equalsIgnoreCase(configFile.getData().getString("DataStorage", "SQLITE"))) {
 			try {
 				// Use the platform driver (or optional MySQLDriver plugin), as in 7.1.1.

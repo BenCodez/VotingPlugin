@@ -187,6 +187,35 @@ def legacy_config(data):
     write(path, previous)
 
 
+def startup_recovery(kind, version):
+    # Only the GitHub-hosted disposable runner owns the service used by this fixture.
+    if os.environ.get("RECOVERY_RUNNER") != "github-hosted":
+        raise RuntimeError("Startup outage check requires a disposable GitHub-hosted MySQL service")
+    folder = ROOT / (kind + "-startup")
+    data, cmd = install_backend(folder, kind, 25566, version)
+    db = database(kind + "startup")
+    db.update(AutoReconnect=dict(Enabled=True, RetryDelays=[2], MaxRetries=90))
+    configure(data, db)
+
+    def mysql(action):
+        subprocess.run(["sudo", "systemctl", action, "mysql"], check=True, timeout=60)
+
+    try:
+        mysql("stop")
+        with server(folder, cmd) as backend:
+            backend.expect("Startup paused, retrying", timeout=90)
+            backend.expect("waiting for its user database", "vote total " + PLAYER)
+            mysql("start")
+            backend.expect("SQL user storage recovered after", timeout=90)
+            backend.send(f"adminvote vote {PLAYER} FirstSite")
+            verify(backend, 1)
+    finally:
+        mysql("start")
+    # The same data must be available on the first successful attempt after restart.
+    with server(folder, cmd) as backend:
+        verify(backend, 1)
+
+
 def standalone(kind, storage, version):
     folder = ROOT / (kind + storage)
     data, cmd = install_backend(folder, kind, 25566, version)
@@ -524,7 +553,10 @@ def network(suite, method):
 
 
 def main(suite):
-    if suite == "standalone":
+    if suite == "sql-recovery":
+        stages = {"Paper SQL recovery": lambda: startup_recovery("paper", "26.4.1"),
+                  "Folia SQL recovery": lambda: startup_recovery("folia", "1.21.11")}
+    elif suite == "standalone":
         stages = {"Paper SQLite": lambda: standalone("paper", "sqlite", "26.4.1"),
                   "Paper MySQL": lambda: standalone("paper", "mysql", "26.4.1"),
                   "Folia SQLite": lambda: standalone("folia", "sqlite", "1.21.11")}

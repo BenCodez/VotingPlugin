@@ -25,6 +25,11 @@ import lombok.Getter;
 
 public class Config extends YMLFile {
 
+	public boolean isSqlStartupRecoveryEnabled() {
+		return "MYSQL".equalsIgnoreCase(getData().getString("DataStorage", ""))
+				&& getData().getBoolean("Database.AutoReconnect.Enabled", false);
+	}
+
 	/** Explicit permission for executable deployment over private-network plaintext HTTP. */
 	public boolean getControlAllowInsecureHttpPluginDeployment() {
 		return getData().getBoolean("Control.AllowInsecureHttpPluginDeployment", false);
