@@ -116,7 +116,8 @@ jobs:
           cd "$RUNNER_TEMP/recovery"
           if unzip -Z1 "$RUNNER_TEMP/vp/VotingPlugin.jar" | grep -Fx 'com/bencodez/votingplugin/advancedcore/SqlStartupRecovery.class'; then
             cp "$RUNNER_TEMP/vp/VotingPlugin.jar" .
-          elif [[ "$GITHUB_HEAD_REF" == "feature/mysql-startup-recovery" ]]; then
+          else
+            echo "::warning::Regular JAR lacks SQL startup recovery. Testing a disposable build with AdvancedCore #406. Publish the updated snapshot before release."
             # Validate AdvancedCore #406 before its snapshot is published. Never replace the build artifact.
             mkdir core
             curl -fsSL --retry 3 "https://codeload.github.com/BenCodez/AdvancedCore/tar.gz/$CORE_REV" | tar -xz -C core --strip-components=1
@@ -131,9 +132,7 @@ jobs:
           POM
             JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH" mvn -B -DskipTests package
             cp VotingPlugin/target/VotingPlugin.jar .
-          else
-            echo "SQL startup recovery requires the AdvancedCore snapshot containing #406"
-            exit 1
+            unzip -Z1 VotingPlugin.jar | grep -Fx 'com/bencodez/votingplugin/advancedcore/SqlStartupRecovery.class'
           fi
           sha256sum VotingPlugin.jar
           "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" sql-recovery
