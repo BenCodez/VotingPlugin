@@ -194,7 +194,9 @@ def startup_recovery(kind, version):
     folder = ROOT / (kind + "-startup")
     data, cmd = install_backend(folder, kind, 25566, version)
     db = database(kind + "startup")
-    db.update(AutoReconnect=dict(Enabled=True, RetryDelays=[2], MaxRetries=90))
+    # A MySQL restart clears cached authentication. Match the existing MYSQL
+    # transport outage fixture on this disposable loopback database only.
+    db.update(PublicKeyRetrieval=True, AutoReconnect=dict(Enabled=True, RetryDelays=[2], MaxRetries=90))
     configure(data, db)
 
     def mysql(action):
@@ -206,6 +208,7 @@ def startup_recovery(kind, version):
             backend.expect("Startup paused, retrying", timeout=90)
             backend.expect("waiting for its user database", "vote total " + PLAYER)
             mysql("start")
+            wait_for_sockets({3306}, listening=True)
             backend.expect("SQL user storage recovered after", timeout=90)
             backend.send(f"adminvote vote {PLAYER} FirstSite")
             verify(backend, 1)
