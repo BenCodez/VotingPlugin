@@ -139,6 +139,9 @@ public final class NeoForgeRuntime implements AutoCloseable {
             throw new IOException("SQLite JDBC is unavailable. Install the MySQLDriver NeoForge mod "
                     + "in the server's mods directory and restart.", failure);
         }
+        if (proxyConfiguration.mysql() != null) {
+            NeoForgeMysqlDataSource.loadDriver(NeoForgeRuntime.class.getClassLoader());
+        }
         SqlUserBackend storage;
         try {
             // Use AdvancedCore's existing SQL backend and its atomic user transactions.

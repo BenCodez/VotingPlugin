@@ -17,7 +17,6 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ServiceLoader;
 import java.util.Arrays;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -210,27 +209,16 @@ public class PackagedArtifactTest {
     }
 
     @Test
-    void packagedMysqlDriverAndPrivateServiceProvidersLinkWithoutExternalJdbcLibraries() throws Exception {
-        String prefix = "com.bencodez.votingplugin.neoforge.mariadb.jdbc.";
+    void neoForgeMysqlUsesTheExternalDriver() throws Exception {
         try (JarFile artifact = new JarFile(packagedJar().toFile())) {
-            assertNotNull(artifact.getEntry(prefix.replace('.', '/') + "Driver.class"));
-            assertNull(artifact.getEntry("org/mariadb/jdbc/Driver.class"));
-            var drivers = artifact.getEntry("META-INF/services/java.sql.Driver");
-            if (drivers != null) {
-                String providers = new String(artifact.getInputStream(drivers).readAllBytes(), StandardCharsets.UTF_8);
-                assertFalse(providers.contains("mariadb"), "The private driver must not claim global JDBC URLs");
-            }
+            assertTrue(artifact.stream().map(JarEntry::getName).noneMatch(name -> name.startsWith("com/mysql/")
+                    || name.contains("/mariadb/") || name.equals("META-INF/services/java.sql.Driver")),
+                    "MySQLDriver supplies the database drivers");
         }
         URL platformSlf4j = org.slf4j.Logger.class.getProtectionDomain().getCodeSource().getLocation();
-        try (URLClassLoader loader = new URLClassLoader(new URL[] {packagedJar().toUri().toURL(), platformSlf4j},
+        URL driver = com.mysql.cj.jdbc.Driver.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[] {packagedJar().toUri().toURL(), platformSlf4j, driver},
                 ClassLoader.getPlatformClassLoader())) {
-            assertNotNull(Class.forName(prefix + "Driver", false, loader));
-            for (String name : new String[] {"AuthenticationPluginFactory", "TlsSocketPlugin", "Codec", "CredentialPlugin"}) {
-                Class<?> service = Class.forName(prefix + "plugin." + name, true, loader);
-                var providers = ServiceLoader.load(service, loader).iterator();
-                assertTrue(providers.hasNext(), "Missing relocated " + name + " providers");
-                while (providers.hasNext()) assertTrue(service.isInstance(providers.next()));
-            }
             Class<?> settings = Class.forName(
                     "com.bencodez.votingplugin.neoforge.NeoForgeProxyTransportConfiguration$Mysql", true, loader);
             var constructor = settings.getDeclaredConstructors()[0];
@@ -247,8 +235,7 @@ public class PackagedArtifactTest {
 
     @Test
     void packagedProxySqlDriverSelectionKeepsExternalMariaDbIdentity() throws Exception {
-        // The private NeoForge transport driver must not become the default proxy SQL driver.
-        // Shade can otherwise rewrite string constants in both plugin and shaded SDK classes.
+        // Shade must not rewrite the driver name in plugin or shaded SDK classes.
         try (URLClassLoader loader = new URLClassLoader(new URL[] {packagedJar().toUri().toURL()},
                 ClassLoader.getPlatformClassLoader())) {
             Class<?> installer = Class.forName(
@@ -256,7 +243,7 @@ public class PackagedArtifactTest {
             var field = installer.getDeclaredField("MARIADB");
             field.setAccessible(true);
             assertTrue("org.mariadb.jdbc.Driver".equals(field.get(null)),
-                    "Velocity must probe the external MariaDB driver, not the NeoForge-private driver");
+                    "Velocity must probe the external MariaDB driver");
         }
         try (JarFile artifact = new JarFile(packagedJar().toFile())) {
             for (String path : new String[] {
@@ -267,8 +254,6 @@ public class PackagedArtifactTest {
                 String bytes = new String(artifact.getInputStream(entry).readAllBytes(), StandardCharsets.ISO_8859_1);
                 assertTrue(bytes.contains("org.mariadb.jdbc.Driver"),
                         "Proxy SQL must retain the external MariaDB driver identity: " + path);
-                assertFalse(bytes.contains("com.bencodez.votingplugin.neoforge.mariadb.jdbc.Driver"),
-                        "NeoForge's private driver must not replace the proxy SQL default: " + path);
             }
         }
     }

@@ -1,44 +1,57 @@
 package com.bencodez.votingplugin.neoforge;
 
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.sql.Connection;
+import java.sql.Driver;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.Properties;
 import java.util.logging.Logger;
 
 import javax.sql.DataSource;
 
-import org.mariadb.jdbc.Configuration;
-import org.mariadb.jdbc.Driver;
-
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
-/** The bundled, privately relocated driver is selected directly, without global JDBC registration lookup. */
+/** Uses the MySQL driver supplied by the MySQLDriver mod, without a global JDBC lookup. */
 final class NeoForgeMysqlDataSource {
+    private static final String DRIVER = "com.mysql.cj.jdbc.Driver";
+    /** Settings are passed as properties, so a database name or password cannot add URL options. */
+    private static final String URL = "jdbc:mysql:///";
+
     private NeoForgeMysqlDataSource() { }
 
-    static Configuration configuration(NeoForgeProxyTransportConfiguration.Mysql settings) {
-        // Programmatic fields keep database names and opaque credentials out of URL option parsing.
-        // Connector/J 3.5.10 initializes nonMappedOptions only through parse().
-        // Replace the seed address before adding the configured endpoint.
-        Configuration.Builder builder;
+    static Driver loadDriver(ClassLoader loader) throws IOException {
         try {
-            builder = Configuration.parse("jdbc:mariadb://localhost/").toBuilder().addresses();
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Cannot initialize MariaDB driver defaults", failure);
+            return (Driver) Class.forName(DRIVER, true, loader).getDeclaredConstructor().newInstance();
+        } catch (ReflectiveOperationException | LinkageError | ClassCastException failure) {
+            throw new IOException("MySQL JDBC is unavailable. Install the MySQLDriver 1.1 or newer NeoForge mod "
+                    + "in the server's mods directory and restart.", failure);
         }
-        return builder.addHost(settings.host(), settings.port()).database(settings.database())
-                .user(settings.username()).password(settings.password()).connectTimeout(2000).socketTimeout(2000)
-                .sslMode(settings.ssl() ? "verify-full" : "disable")
-                .allowPublicKeyRetrieval(settings.publicKeyRetrieval()).allowLocalInfile(false)
-                .allowMultiQueries(false).dumpQueriesOnException(false).build();
     }
 
-    static HikariDataSource open(NeoForgeProxyTransportConfiguration.Mysql settings) {
+    static Properties properties(NeoForgeProxyTransportConfiguration.Mysql settings) {
+        Properties properties = new Properties();
+        properties.setProperty("host", settings.host());
+        properties.setProperty("port", Integer.toString(settings.port()));
+        properties.setProperty("dbname", settings.database());
+        properties.setProperty("user", settings.username());
+        properties.setProperty("password", settings.password());
+        properties.setProperty("connectTimeout", "2000");
+        properties.setProperty("socketTimeout", "2000");
+        properties.setProperty("sslMode", settings.ssl() ? "VERIFY_IDENTITY" : "DISABLED");
+        properties.setProperty("allowPublicKeyRetrieval", Boolean.toString(settings.publicKeyRetrieval()));
+        properties.setProperty("allowLoadLocalInfile", "false");
+        properties.setProperty("allowMultiQueries", "false");
+        properties.setProperty("dumpQueriesOnException", "false");
+        return properties;
+    }
+
+    static HikariDataSource open(NeoForgeProxyTransportConfiguration.Mysql settings) throws IOException {
         HikariConfig pool = new HikariConfig();
         pool.setPoolName("VotingPlugin-NeoForge-MySQL");
-        pool.setDataSource(new Source(configuration(settings)));
+        pool.setDataSource(new Source(loadDriver(NeoForgeMysqlDataSource.class.getClassLoader()), properties(settings)));
         pool.setMaximumPoolSize(settings.maxConnections());
         pool.setMinimumIdle(0);
         pool.setConnectionTimeout(2000);
@@ -48,25 +61,17 @@ final class NeoForgeMysqlDataSource {
     }
 
     private static final class Source implements DataSource {
-        private final Configuration configuration;
-        Source(Configuration configuration) {
-            // Direct use still initializes Connector/J's global registration.
-            // Remove only this private driver class before admitting pool work,
-            // including startup/connection failures that never reach shutdown.
-            new Driver();
-            var registered = java.sql.DriverManager.getDrivers();
-            while (registered.hasMoreElements()) {
-                java.sql.Driver driver = registered.nextElement();
-                if (driver.getClass() == Driver.class) {
-                    try { java.sql.DriverManager.deregisterDriver(driver); }
-                    catch (SQLException failure) {
-                        throw new IllegalStateException("Unable to isolate transport driver");
-                    }
-                }
-            }
-            this.configuration = configuration;
+        private final Driver driver;
+        private final Properties properties;
+        Source(Driver driver, Properties properties) {
+            this.driver = driver;
+            this.properties = properties;
         }
-        @Override public Connection getConnection() throws SQLException { return Driver.connect(configuration); }
+        @Override public Connection getConnection() throws SQLException {
+            Connection connection = driver.connect(URL, (Properties) properties.clone());
+            if (connection == null) throw new SQLException("MySQL driver refused the transport connection");
+            return connection;
+        }
         @Override public Connection getConnection(String user, String password) throws SQLException {
             throw new SQLFeatureNotSupportedException("Use the configured transport credentials");
         }
@@ -77,7 +82,7 @@ final class NeoForgeMysqlDataSource {
         @Override public int getLoginTimeout() { return 2; }
         @Override public void setLoginTimeout(int seconds) throws SQLException {
             if (seconds < 0) throw new SQLException("Invalid login timeout");
-            // The immutable driver configuration retains the stricter two-second connection bound.
+            // The driver properties retain the stricter two-second connection bound.
         }
         @Override public Logger getParentLogger() { return Logger.getLogger("VotingPlugin-NeoForge-MySQL"); }
         @Override public <T> T unwrap(Class<T> type) throws SQLException {

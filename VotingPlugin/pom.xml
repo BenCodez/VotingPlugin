@@ -127,19 +127,6 @@
                         </filter>
                     </filters>
                     <relocations>
-                        <!-- Keep external JDBC driver-name strings unchanged in proxy consumers.
-                             Relocate the private Driver's JVM paths separately; ordinary relocation
-                             continues to rewrite its sibling classes and service providers. -->
-                        <relocation>
-                            <pattern>org.mariadb</pattern>
-                            <shadedPattern>${project.groupId}.votingplugin.neoforge.mariadb</shadedPattern>
-                            <excludes><exclude>org.mariadb.jdbc.Driver</exclude></excludes>
-                        </relocation>
-                        <relocation>
-                            <pattern>org/mariadb/jdbc/Driver</pattern>
-                            <shadedPattern>com/bencodez/votingplugin/neoforge/mariadb/jdbc/Driver</shadedPattern>
-                            <rawString>true</rawString>
-                        </relocation>
                         <relocation>
                             <pattern>com.tcoded.folialib</pattern>
                             <shadedPattern>
@@ -220,13 +207,6 @@
                             <minimizeJar>false</minimizeJar>
                             <createDependencyReducedPom>false</createDependencyReducedPom>
                             <filters>
-                                <filter>
-                                    <artifact>org.mariadb.jdbc:mariadb-java-client</artifact>
-                                    <excludes>
-                                        <!-- The NeoForge transport selects its private driver explicitly. -->
-                                        <exclude>META-INF/services/java.sql.Driver</exclude>
-                                    </excludes>
-                                </filter>
                                 <!-- Keep this PR buildable against both the current published
                                      AdvancedCore SNAPSHOT and its coordinated slimmer successor. -->
                                 <filter>
@@ -307,7 +287,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.5.4</version>
+                <version>3.7.0</version>
                 <configuration>
                     <systemPropertyVariables>
                         <votingplugin.neoforgeGsonJar>${project.build.directory}/test-platform-libraries/gson-2.10.1.jar</votingplugin.neoforgeGsonJar>
@@ -400,9 +380,11 @@
     </repositories>
     <dependencies>
         <dependency>
-            <groupId>org.mariadb.jdbc</groupId>
-            <artifactId>mariadb-java-client</artifactId>
-            <version>3.5.10</version>
+            <!-- The driver MySQLDriver supplies to NeoForge; never bundled. -->
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <version>26.10.0</version>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>net.neoforged</groupId>

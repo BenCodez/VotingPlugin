@@ -128,8 +128,9 @@ key. `CommunicationEncryption` is a separate optional confidentiality layer.
 MySQL uses `Database.Host`, `Port`, `Database`, `Username`, `Password`, `UseSSL`,
 `PublicKeyRetrieval`, `MaxConnections` and optional `DbType` (`MYSQL` or
 `MARIADB`). These are transport settings even though user storage remains SQLite.
-The adapter bundles a privately relocated MariaDB Connector/J 3.5.10; no companion
-server plugin or separately installed JDBC JAR is required. Enabled SSL verifies
+The driver comes from the MySQLDriver NeoForge mod, version 1.1 or newer, which
+also supplies SQLite. VotingPlugin does not bundle one, and stops at startup with an
+install message when `BungeeMethod: MYSQL` is selected without it. Enabled SSL verifies
 the server certificate and hostname. Credentials are passed as opaque driver
 fields rather than concatenated into URL options. TCP and certificate trust
 still require the operator's normal database configuration.
