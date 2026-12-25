@@ -683,7 +683,14 @@ class VotingPluginProxyLifecycleTest {
 		// The timer repeats the question only where votes are still waiting.
 		Method probe = VotingPluginProxy.class.getDeclaredMethod("probeReliableVoteDeliveryCapabilities");
 		probe.setAccessible(true);
-		((java.util.Map<?, ?>) field(proxy, "voteDeliveryCapabilityProbes")).clear();
+		ReflectiveAccess.invoke(probe, proxy, new Object[]{});
+		org.mockito.Mockito.verifyNoMoreInteractions(messages);
+
+		@SuppressWarnings("unchecked")
+		java.util.Map<String, Long> asked = (java.util.Map<String, Long>) field(proxy, "voteDeliveryCapabilityProbes");
+		assertEquals(1, asked.size());
+		asked.replaceAll((server, time) -> time - java.util.concurrent.TimeUnit.SECONDS.toNanos(31));
+		ReflectiveAccess.invoke(probe, proxy, new Object[]{});
 		ReflectiveAccess.invoke(probe, proxy, new Object[]{});
 		verify(messages, org.mockito.Mockito.times(2)).sendMessage(org.mockito.ArgumentMatchers.eq("survival"),
 				org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.any(JsonEnvelope.class));
