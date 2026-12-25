@@ -84,16 +84,115 @@ public class PackagedArtifactTest {
                 Files.size(artifactPath));
     }
 
+    private static final java.util.List<String> TRIMMED = java.util.List.of(
+            "com/bencodez/votingplugin/advancedcore/rhino/", "org/mozilla/classfile/", "redis/clients/", "org/json/",
+            "org/eclipse/paho/", "org/apache/commons/pool2/", "com/bencodez/votingplugin/simpleapi/hikari/",
+            "com/bencodez/simpleapi/configurate/", "com/bencodez/simpleapi/geantyref/");
+
+    private static boolean trimmed(String name) {
+        return TRIMMED.stream().anyMatch(name::startsWith);
+    }
+
     @Test
-    void shrunkLibrariesKeepEverythingThePluginCalls() throws Exception {
-        String rhino = "com/bencodez/votingplugin/advancedcore/rhino/";
+    void trimmedLibrariesKeepEverythingThePluginCalls() throws Exception {
         try (JarFile artifact = new JarFile(packagedJar().toFile())) {
-            var missing = new ClassLinks(artifact).missing(name -> name.startsWith(rhino)
-                    || name.startsWith("redis/clients/") || name.startsWith("org/json/")
-                    || name.startsWith("org/mozilla/"));
-            assertEquals(java.util.Set.of(), missing);
-            assertNull(artifact.getEntry(rhino + "optimizer/Codegen.class"), "Rhino's compiler is never used");
+            ClassLinks links = new ClassLinks(artifact);
+            assertEquals(java.util.Set.of(), links.missing(PackagedArtifactTest::trimmed));
+            assertEquals(java.util.Set.of(), links.enumsWithoutValues(), "EnumMap and valueOf find values() by name");
+            assertNull(artifact.getEntry("com/bencodez/votingplugin/advancedcore/rhino/optimizer/Codegen.class"),
+                    "Rhino's compiler is never used");
             assertNull(artifact.getEntry("redis/clients/jedis/UnifiedJedis.class"), "Unused Jedis client");
+            assertNull(artifact.getEntry("com/bencodez/votingplugin/snakeyaml/Yaml.class"), "Second SnakeYAML copy");
+        }
+    }
+
+    @Test
+    void trimmedLibrariesStillWorkFromThePackagedJar(@TempDir Path directory) throws Exception {
+        Files.writeString(directory.resolve("LibraryProbe.java"), """
+                import com.bencodez.simpleapi.configurate.yaml.YamlConfigurationLoader;
+                import com.bencodez.simpleapi.configurate.yaml.internal.snakeyaml.*;
+                import com.bencodez.votingplugin.simpleapi.hikari.*;
+                import org.eclipse.paho.client.mqttv3.*;
+                import org.eclipse.paho.client.mqttv3.persist.MqttDefaultFilePersistence;
+
+                public final class LibraryProbe {
+                    static void check(boolean passed, String what) {
+                        if (!passed) throw new AssertionError(what);
+                    }
+
+                    public static void yaml(java.nio.file.Path folder) throws Exception {
+                        var loader = YamlConfigurationLoader.builder().path(folder.resolve("probe.yml")).build();
+                        var node = loader.load();
+                        node.node("Votes", "Amount").set(5);
+                        node.node("Votes", "Enabled").set(true);
+                        node.node("Commands").setList(String.class, java.util.List.of("say a", "say 'b'"));
+                        loader.save(node);
+                        var read = loader.load();
+                        check(read.node("Votes", "Amount").getInt() == 5 && read.node("Votes", "Enabled").getBoolean()
+                                && read.node("Commands").getList(String.class).equals(java.util.List.of("say a", "say 'b'")),
+                                "Configurate round trip");
+                    }
+
+                    public static void comments(java.nio.file.Path folder) {
+                        var load = new LoaderOptions();
+                        load.setProcessComments(true);
+                        var dump = new DumperOptions();
+                        dump.setProcessComments(true);
+                        var text = new java.io.StringWriter();
+                        var yaml = new Yaml(load, dump);
+                        yaml.serialize(yaml.compose(new java.io.StringReader("# note\\nKey: 'v' # end\\nList:\\n- 1\\n")), text);
+                        check(text.toString().equals("# note\\nKey: 'v' # end\\nList:\\n- 1\\n"), "Comments: " + text);
+                    }
+
+                    public static void hikari(java.nio.file.Path folder) {
+                        var properties = new java.util.Properties();
+                        properties.setProperty("maximumPoolSize", "3");
+                        properties.setProperty("jdbcUrl", "jdbc:none:probe");
+                        var copy = new HikariConfig();
+                        new HikariConfig(properties).copyStateTo(copy);
+                        check(copy.getMaximumPoolSize() == 3 && "jdbc:none:probe".equals(copy.getJdbcUrl()), "Hikari");
+                    }
+
+                    public static void mqtt(java.nio.file.Path folder) throws Exception {
+                        for (String scheme : new String[] { "tcp", "ssl", "ws", "wss" }) {
+                            var client = new MqttAsyncClient(scheme + "://127.0.0.1:1", "probe",
+                                    new MqttDefaultFilePersistence(folder.toString()));
+                            try {
+                                client.connect(new MqttConnectOptions()).waitForCompletion(5000);
+                                check(false, "Nothing listens on port 1");
+                            } catch (MqttException refused) {
+                                check(refused.getReasonCode() == MqttException.REASON_CODE_SERVER_CONNECT_ERROR
+                                        && refused.getMessage().equals("Unable to connect to server"),
+                                        scheme + ": " + refused);
+                            } finally {
+                                client.close(true);
+                            }
+                        }
+                    }
+                }
+                """);
+        var compiler = ToolProvider.getSystemJavaCompiler();
+        StringWriter diagnostics = new StringWriter();
+        Path untrimmed = untrimmedJar();
+        try (var files = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
+            // Compile against the full libraries, so a missing part shows up when the trimmed JAR runs it.
+            assertTrue(compiler.getTask(diagnostics, files, null, java.util.List.of("--release", "21", "-proc:none",
+                    "-classpath", untrimmed.toString(), "-d", directory.toString()), null,
+                    files.getJavaFileObjects(directory.resolve("LibraryProbe.java").toFile())).call(),
+                    diagnostics.toString());
+        }
+        URL platformSlf4j = org.slf4j.Logger.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { directory.toUri().toURL(),
+                packagedJar().toUri().toURL(), platformSlf4j }, ClassLoader.getPlatformClassLoader())) {
+            Class<?> probe = loader.loadClass("LibraryProbe");
+            org.junit.jupiter.api.Assertions.assertAll(java.util.stream.Stream
+                    .of("yaml", "comments", "hikari", "mqtt").map(name -> () -> {
+                        try {
+                            probe.getMethod(name, Path.class).invoke(null, directory);
+                        } catch (java.lang.reflect.InvocationTargetException failure) {
+                            throw new AssertionError(name + ": " + failure.getCause(), failure.getCause());
+                        }
+                    }));
         }
     }
 
@@ -103,9 +202,7 @@ public class PackagedArtifactTest {
                 JarFile after = new JarFile(packagedJar().toFile())) {
             for (JarEntry entry : java.util.Collections.list(before.entries())) {
                 String name = entry.getName();
-                boolean trimmed = name.startsWith("com/bencodez/votingplugin/advancedcore/rhino/")
-                        || name.startsWith("redis/clients/") || name.startsWith("org/json/")
-                        || name.startsWith("org/mozilla/") || name.startsWith("org/jetbrains/annotations/")
+                boolean trimmed = trimmed(name) || name.startsWith("org/jetbrains/annotations/")
                         || name.startsWith("org/intellij/lang/annotations/");
                 if (entry.isDirectory() || trimmed && name.endsWith(".class")) continue;
                 assertNotNull(after.getEntry(name), "Trimming removed " + name);

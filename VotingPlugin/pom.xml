@@ -176,8 +176,9 @@
                             <shadedPattern>${project.groupId}.simpleapi.geantyref</shadedPattern>
                         </relocation>
                         <relocation>
+                            <!-- Configurate already bundles SnakeYAML; share that copy. -->
                             <pattern>org.yaml.snakeyaml</pattern>
-                            <shadedPattern>${project.groupId}.votingplugin.snakeyaml</shadedPattern>
+                            <shadedPattern>${project.groupId}.simpleapi.configurate.yaml.internal.snakeyaml</shadedPattern>
                         </relocation>
                         <relocation>
                             <pattern>org.checkerframework</pattern>
@@ -204,6 +205,7 @@
                                     <exclude>org.bouncycastle:*</exclude>
                                     <!-- SQLite is always supplied by the platform or an external driver provider. -->
                                     <exclude>org.xerial:sqlite-jdbc</exclude>
+                                    <exclude>org.yaml:snakeyaml</exclude>
                                 </excludes>
                             </artifactSet>
                             <minimizeJar>false</minimizeJar>
@@ -286,6 +288,8 @@
                                 <property name="full" location="${project.build.directory}/untrimmed.jar" />
                                 <property name="shrunk" location="${project.build.directory}/shrunk-libraries.jar" />
                                 <property name="rhino" value="com/bencodez/votingplugin/advancedcore/rhino" />
+                                <!-- Keep in step with src/build/shrink-libraries.pro. -->
+                                <property name="libraries" value="${rhino}/**/*.class,org/mozilla/classfile/*.class,redis/clients/**/*.class,org/json/**/*.class,org/eclipse/paho/**/*.class,org/apache/commons/pool2/**/*.class,com/bencodez/votingplugin/simpleapi/hikari/**/*.class,com/bencodez/simpleapi/configurate/**/*.class,com/bencodez/simpleapi/geantyref/**/*.class" />
                                 <!-- Older AdvancedCore builds still need the interpreter to report syntax errors. -->
                                 <move file="${final}" tofile="${full}" overwrite="true" />
                                 <condition property="interpreter" value=",!${rhino}/Interpreter*.class" else="">
@@ -308,8 +312,8 @@
                                 <zip destfile="${final}" encoding="UTF-8" level="9" duplicate="fail" zip64Mode="as-needed">
                                     <zipfileset src="${full}" includes="META-INF/MANIFEST.MF" />
                                     <!-- The annotations are compile-time only. -->
-                                    <zipfileset src="${full}" excludes="META-INF/MANIFEST.MF,${rhino}/**/*.class,redis/clients/**/*.class,org/json/**/*.class,org/mozilla/classfile/*.class,org/jetbrains/annotations/**,org/intellij/lang/annotations/**" />
-                                    <zipfileset src="${shrunk}" includes="${rhino}/**/*.class,redis/clients/**/*.class,org/json/**/*.class,org/mozilla/classfile/*.class" />
+                                    <zipfileset src="${full}" excludes="META-INF/MANIFEST.MF,${libraries},org/jetbrains/annotations/**,org/intellij/lang/annotations/**" />
+                                    <zipfileset src="${shrunk}" includes="${libraries}" />
                                 </zip>
                             </target>
                         </configuration>

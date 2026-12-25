@@ -44,6 +44,16 @@ final class ClassLinks {
         return missing;
     }
 
+    /** Enums whose values() method is gone although the class is still there. */
+    Set<String> enumsWithoutValues() {
+        Set<String> broken = new TreeSet<>();
+        files.forEach((name, file) -> {
+            if (file.parents().contains("java/lang/Enum")
+                    && !file.members().contains("values()[L" + name + ";")) broken.add(name);
+        });
+        return broken;
+    }
+
     private boolean declares(String owner, String member) {
         ClassFile file = files.get(owner);
         // Object declares its own methods; other parents outside the JAR cannot be checked here.

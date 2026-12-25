@@ -27,11 +27,15 @@ These are small conservative optimizations, not removal of supported features.
 
 ## Trimmed libraries
 
-After shading, ProGuard removes unused code from the bundled Rhino, Jedis and
-`org.json` classes. AdvancedCore only parses scripts with Rhino, and VotingPlugin
-uses a small part of Jedis. Nothing is renamed or optimized. All plugin,
-AdvancedCore and SimpleAPI classes, and every other library, keep their original
-bytes. Rules are in `VotingPlugin/src/build/shrink-libraries.pro`.
+After shading, ProGuard removes unused code from these bundled libraries: Rhino,
+Jedis, `org.json`, Paho MQTT, Commons Pool, HikariCP, Configurate and GeantyRef.
+Nothing is renamed or optimized. All plugin, AdvancedCore and SimpleAPI classes,
+and every other library, keep their original bytes. Rules are in
+`VotingPlugin/src/build/shrink-libraries.pro`, and the pom's `libraries` property
+lists the same packages.
+
+Configurate bundles its own SnakeYAML. The code that uses `org.yaml.snakeyaml` is
+pointed at that copy, so a second one is not shipped.
 
 Rhino's interpreter is also removed when the embedded AdvancedCore reports
 syntax errors without it. Older AdvancedCore builds keep it.
