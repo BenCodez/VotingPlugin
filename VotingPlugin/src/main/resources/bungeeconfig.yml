@@ -350,6 +350,7 @@ PointsOnVote: 1
 # If false, spigot servers will EACH set their own totals
 # If false, AllowUnJoined should be enabled on bungee, spigot servers will handle that
 # Recommeneded to leave enabled, setups with this disabled are currently unsupported
+# Cached votes use the current value, let them be delivered before changing this or totals may be wrong
 BungeeManageTotals: true
 
 # Geyser/bedrock player settings

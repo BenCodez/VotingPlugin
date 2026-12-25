@@ -78,7 +78,6 @@ public class SocketBackendProxyTransport implements BackendProxyTransport {
 	 */
 	private void verifyListenerPortAvailable() {
 		try (ServerSocket probe = new ServerSocket()) {
-			probe.setReuseAddress(false);
 			probe.bind(new InetSocketAddress(spigotHost, spigotPort));
 		} catch (IOException unavailable) {
 			throw new IllegalStateException("Socket backend proxy listener is unavailable at " + spigotHost + ":"
