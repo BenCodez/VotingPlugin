@@ -89,6 +89,23 @@ class ProxyOriginProducerTest {
         assertFalse(legacy.getValue().getFields().keySet().stream().anyMatch(k -> k.startsWith("_vpOrigin")));
     }
 
+    @Test void failedMysqlSendLogsAUsefulReasonWithoutQueryText() throws Exception {
+        var sql = mock(MySqlMessenger.class);
+        doThrow(new java.sql.SQLException("near 'private payload'", "42S02", 1146)).when(sql).sendToBackend(any(), any());
+        VotingPluginProxyTestImpl spied = spy(proxy);
+        when(spied.getConfig().getDebug()).thenReturn(true);
+        proxy = spied;
+        set("proxyMysqlMessenger", sql);
+        proxy.setMethod(BungeeMethod.MYSQL);
+        assertFalse(VotingPluginProxyAccess.sendProxyBroadcastEnvelopeNow(proxy, "legacy", localVote("Alex")));
+        verify(spied).debug("MySQL message to legacy failed: SQLException, SQL state 42S02, code 1146");
+
+        var recovered = VotingPluginWire.vote("Alex", java.util.UUID.randomUUID().toString(), "fixture-site", 1234L,
+                false, true, new VoteTotalsSnapshot().toStorageString(), java.util.UUID.randomUUID(), false, false, 1, 1);
+        assertFalse(VotingPluginProxyAccess.sendProxyBroadcastEnvelopeNow(proxy, "backend-test", recovered));
+        verify(spied).debug("MySQL message to backend-test failed: Retained vote lacks local proxy admission provenance");
+    }
+
     private JsonEnvelope localVote(String player) throws Exception {
         var id = java.util.UUID.randomUUID();
         var totals = new VoteTotalsSnapshot();

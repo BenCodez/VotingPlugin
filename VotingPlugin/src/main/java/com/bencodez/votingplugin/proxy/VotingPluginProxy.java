@@ -4932,7 +4932,10 @@ public abstract class VotingPluginProxy {
 					ProxyOriginEnvelopeSignature.Domain.MYSQL, server));
 			return true;
 		} catch (SQLException | RuntimeException failure) {
-			debug("MySQL envelope publication failed");
+			// Database messages can quote the query, so report only their codes.
+			debug("MySQL message to " + server + " failed: " + (failure instanceof SQLException sql
+					? sql.getClass().getSimpleName() + ", SQL state " + sql.getSQLState() + ", code " + sql.getErrorCode()
+					: failure.getMessage()));
 			return false;
 		}
 	}
@@ -7311,7 +7314,7 @@ public abstract class VotingPluginProxy {
 			String votePayload = canonicalOccurrenceTime == 0L ? text.toString()
 					: VoteOccurrenceMetadata.store(text.toString(), canonicalOccurrenceTime);
 
-VoteLogStatus voteStatus = VoteLogStatus.IMMEDIATE;
+			VoteLogStatus voteStatus = VoteLogStatus.IMMEDIATE;
 			boolean standaloneProxyBroadcast = canValidateStandaloneBroadcast && (proxyBroadcastHandled
 					|| proxyBroadcastDecider.usesImmediateForwarding(playerOnline));
 			if (sendVotesToAllServers && retryState.rewardServers == null) {
