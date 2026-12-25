@@ -3,6 +3,7 @@ package com.bencodez.votingplugin.tests.packaging;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.lang.invoke.MethodType;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -10,6 +11,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Predicate;
 import java.util.jar.JarFile;
+import java.util.regex.Pattern;
 
 /** Reads class files in a JAR to find references to classes, methods or fields that it no longer contains. */
 final class ClassLinks {
@@ -56,13 +58,45 @@ final class ClassLinks {
 
     private boolean declares(String owner, String member) {
         ClassFile file = files.get(owner);
-        // Object declares its own methods; other parents outside the JAR cannot be checked here.
-        if (file == null) return !owner.equals("java/lang/Object") || OBJECT.contains(member.replaceAll("\\(.*", ""));
-        return file.members().contains(member) || file.parents().stream().anyMatch(parent -> declares(parent, member));
+        if (file == null) return declaredOutside(owner, member);
+        if (file.members().contains(member)) return true;
+        // Constructors are not inherited.
+        return !member.startsWith("<init>") && file.parents().stream().anyMatch(parent -> declares(parent, member));
     }
 
-    private static final Set<String> OBJECT = Set.of("<init>", "getClass", "hashCode", "equals", "clone", "toString",
-            "notify", "notifyAll", "wait", "finalize");
+    private static boolean declaredOutside(String owner, String member) {
+        Class<?> type;
+        try {
+            type = Class.forName(owner.replace('/', '.'), false, ClassLoader.getPlatformClassLoader());
+        } catch (ClassNotFoundException platformApi) {
+            return true; // Supplied by the server, so its members are unknown here.
+        }
+        for (Class<?> next = type; next != null; next = next.getSuperclass()) {
+            if (declaredByJdk(next, member)) return true;
+        }
+        return false;
+    }
+
+    private static boolean declaredByJdk(Class<?> type, String member) {
+        for (var method : type.getDeclaredMethods()) {
+            if (member.equals(method.getName() + MethodType.methodType(method.getReturnType(),
+                    method.getParameterTypes()).toMethodDescriptorString())) return true;
+        }
+        for (var field : type.getDeclaredFields()) {
+            if (member.equals(field.getName() + field.getType().descriptorString())) return true;
+        }
+        for (Class<?> parent : type.getInterfaces()) {
+            if (declaredByJdk(parent, member)) return true;
+        }
+        return false;
+    }
+
+    private static void addTypes(String descriptor, Set<String> classes) {
+        var types = DESCRIPTOR_TYPE.matcher(descriptor);
+        while (types.find()) classes.add(types.group(1));
+    }
+
+    private static final Pattern DESCRIPTOR_TYPE = Pattern.compile("L([^;]+);");
 
     private void read(byte[] bytes) throws IOException {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
@@ -90,21 +124,30 @@ final class ClassLinks {
         if (parent != 0) parents.add(text[pool[parent][1]]);
         for (int i = in.readUnsignedShort(); i > 0; i--) parents.add(text[pool[in.readUnsignedShort()][1]]);
         Set<String> members = new HashSet<>();
+        Set<String> classes = new HashSet<>();
         for (int kind = 0; kind < 2; kind++) {
             for (int i = in.readUnsignedShort(); i > 0; i--) {
                 in.readUnsignedShort();
-                members.add(text[in.readUnsignedShort()] + text[in.readUnsignedShort()]);
+                String member = text[in.readUnsignedShort()];
+                String descriptor = text[in.readUnsignedShort()];
+                members.add(member + descriptor);
+                addTypes(descriptor, classes);
                 for (int j = in.readUnsignedShort(); j > 0; j--) {
                     in.readUnsignedShort();
                     in.skipNBytes(in.readInt());
                 }
             }
         }
-        Set<String> classes = new HashSet<>();
         Set<String[]> references = new HashSet<>();
         for (int[] entry : pool) {
             if (entry == null) continue;
-            if (entry[0] == 7) classes.add(text[entry[1]]);
+            if (entry[0] == 7) {
+                String type = text[entry[1]];
+                if (type.startsWith("[")) addTypes(type, classes);
+                else classes.add(type);
+            }
+            if (entry[0] == 12) addTypes(text[entry[2]], classes);
+            if (entry[0] == 16) addTypes(text[entry[1]], classes);
             if (entry[0] >= 9 && entry[0] <= 11) {
                 int[] member = pool[entry[2]];
                 references.add(new String[] { text[pool[entry[1]][1]], text[member[1]] + text[member[2]] });
