@@ -75,8 +75,9 @@ public final class NeoForgeVoteProcessor {
                 .normalizedVoteTime(now);
         NeoForgeVoteSite site = resolved.get();
         if (request.scope() == NeoForgeVoteRequest.Scope.COMPLETE) {
-            NeoForgeVoteAccountingDecision decision = NeoForgeVoteAccountingDecision.capture(input,
-                    configuration.policyFor(site), input.wasOnline(), configuration.pointsOnVote(),
+            NeoForgeVoteAccountingDecision decision = request.proxyTotals() != null
+                    ? NeoForgeVoteAccountingDecision.proxyManaged(request.proxyTotals())
+                    : NeoForgeVoteAccountingDecision.capture(input, configuration.policyFor(site), input.wasOnline(), configuration.pointsOnVote(),
                     configuration.limitVotePoints());
             NeoForgeDeferredVoteStore.DeferralResult deferred = deferredVotes.defer(identity, input, site, decision);
             if (deferred.status() == NeoForgeDeferredVoteStore.Status.CAPACITY_REACHED) {

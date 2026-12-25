@@ -8,7 +8,7 @@ import com.bencodez.votingplugin.core.vote.SharedVotePolicy;
 
 /** Immutable accounting decision captured when a complete vote is accepted. */
 public record NeoForgeVoteAccountingDecision(int total, int daily, int weekly,
-        int points, boolean pointsApplied, int pointLimit) {
+        int points, boolean pointsApplied, int pointLimit, NeoForgeProxyTotals proxyTotals) {
     public NeoForgeVoteAccountingDecision {
         if (total < 0 || total > 1 || daily < 0 || daily > 1 || weekly < 0 || weekly > 1) {
             throw new IllegalArgumentException("Accounting increments must be zero or one");
@@ -16,6 +16,20 @@ public record NeoForgeVoteAccountingDecision(int total, int daily, int weekly,
         if (!pointsApplied && points != 0) {
             throw new IllegalArgumentException("Unapplied points must be zero");
         }
+        if (proxyTotals != null && (total != 0 || daily != 0 || weekly != 0 || pointsApplied)) {
+            throw new IllegalArgumentException("Proxy-managed totals cannot also be incremented");
+        }
+    }
+
+    public NeoForgeVoteAccountingDecision(int total, int daily, int weekly,
+            int points, boolean pointsApplied, int pointLimit) {
+        this(total, daily, weekly, points, pointsApplied, pointLimit, null);
+    }
+
+    /** The proxy already counted this vote, so completion imports its totals instead of adding to them. */
+    static NeoForgeVoteAccountingDecision proxyManaged(NeoForgeProxyTotals totals) {
+        return new NeoForgeVoteAccountingDecision(0, 0, 0, 0, false, 0,
+                Objects.requireNonNull(totals, "totals"));
     }
 
     static NeoForgeVoteAccountingDecision capture(SharedVoteInput input, SharedVotePolicy policy,

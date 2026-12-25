@@ -7,8 +7,11 @@ public final class ProxyRuntimeReplacementLifecycle {
 	/** Returns false for first initialization, which has no old runtime to prepare. */
 	public static boolean prepare(VotingPluginProxy previous) {
 		if (previous == null) return false;
-		previous.validateReplacementTransportSecurity();
-		previous.prepareForRuntimeReplacement();
+		// No vote may acquire an old issuer between the pending-work check and retirement.
+		synchronized (previous) {
+			previous.validateReplacementTransportSecurity();
+			previous.prepareForRuntimeReplacement();
+		}
 		return true;
 	}
 
