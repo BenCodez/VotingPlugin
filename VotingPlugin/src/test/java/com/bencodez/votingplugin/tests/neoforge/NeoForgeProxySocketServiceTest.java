@@ -347,6 +347,17 @@ class NeoForgeProxySocketServiceTest {
     }
 
     @Test
+    void listenerPortIsAvailableRightAfterAQuickRestart() throws IOException {
+        int port = com.bencodez.votingplugin.tests.support.RecentlyUsedPort.create();
+        NeoForgeProxySocketServiceAccess.verifyListenerPortAvailable("127.0.0.1", port);
+        try (java.net.ServerSocket active = new java.net.ServerSocket()) {
+            active.bind(new java.net.InetSocketAddress("127.0.0.1", port));
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> NeoForgeProxySocketServiceAccess.verifyListenerPortAvailable("127.0.0.1", port));
+        }
+    }
+
+    @Test
     void socketCleanupContinuesAfterListenerCloseFailure() {
         SocketHandler listener = mock(SocketHandler.class);
         ClientHandler client = mock(ClientHandler.class);
