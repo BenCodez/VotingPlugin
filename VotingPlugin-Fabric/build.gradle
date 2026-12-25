@@ -1,0 +1,92 @@
+plugins {
+    id 'fabric-loom' version '1.7.4'
+}
+
+version = '7.2-SNAPSHOT'
+group = 'com.bencodez'
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    minecraft 'com.mojang:minecraft:1.21.1'
+    mappings loom.officialMojangMappings()
+    modImplementation 'net.fabricmc:fabric-loader:0.16.14'
+    modImplementation 'net.fabricmc.fabric-api:fabric-api:0.116.5+1.21.1'
+
+    implementation 'org.yaml:snakeyaml:2.7'
+    include 'org.yaml:snakeyaml:2.7'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.4'
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 21
+}
+
+// Compile only the platform-neutral sources required by this module.
+tasks.named('compileJava', JavaCompile) {
+    source('../VotingPlugin/src/main/java/com/bencodez/votingplugin/core/vote/SharedVoteIdentity.java',
+            '../VotingPlugin/src/main/java/com/bencodez/votingplugin/util/ServiceSiteValidator.java')
+}
+
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') {
+        expand(version: project.version)
+    }
+}
+
+jar {
+    from('../LICENSE.md')
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+sourceSets.test.java.setSrcDirs(['../VotingPlugin/src/test/java'])
+sourceSets.test.java.include('com/bencodez/votingplugin/tests/fabric/**')
+
+test {
+    useJUnitPlatform()
+}
+
+// SQLite belongs to the server or an external provider. Same rule as PackagedArtifactTest.
+def sqlitePayload = { String name ->
+    def path = '/' + name.toLowerCase(Locale.ROOT)
+    path.contains('/org/sqlite/') || path.startsWith('/meta-inf/maven/org.xerial/sqlite-jdbc/')
+            || path.endsWith('/sqlite/jdbc.class') || path.endsWith('/sqlitejdbcloader.class')
+            || path.endsWith('/libsqlitejdbc.so') || path.endsWith('/libsqlitejdbc.dylib')
+            || path.endsWith('/sqlitejdbc.dll') || (path.endsWith('.jar') && path.contains('sqlite'))
+}
+
+def rejectSqlite
+rejectSqlite = { InputStream input, String location ->
+    def archive = new java.util.zip.ZipInputStream(input)
+    for (def entry = archive.nextEntry; entry != null; entry = archive.nextEntry) {
+        def path = location + '!/' + entry.name
+        if (sqlitePayload(entry.name)) throw new GradleException("SQLite payload must not be bundled: ${path}")
+        if (entry.name == 'META-INF/services/java.sql.Driver'
+                && new String(archive.readAllBytes(), 'UTF-8').contains('org.sqlite.JDBC')) {
+            throw new GradleException("SQLite service provider must not be bundled: ${path}")
+        }
+        if (entry.name.toLowerCase(Locale.ROOT).endsWith('.jar')) rejectSqlite(archive, path)
+    }
+}
+
+def verifyNoBundledSqlite = tasks.register('verifyNoBundledSqlite') {
+    description = 'Rejects SQLite classes, natives, drivers and services in the distributable JAR.'
+    group = 'verification'
+    def artifact = tasks.named('remapJar').flatMap { it.archiveFile }
+    inputs.file(artifact)
+    doLast {
+        artifact.get().asFile.withInputStream { rejectSqlite(it, artifact.get().asFile.name) }
+    }
+}
+tasks.named('assemble') { dependsOn(verifyNoBundledSqlite) }
+tasks.named('check') { dependsOn(verifyNoBundledSqlite) }
