@@ -5,7 +5,10 @@ acknowledgement protocol when both the proxy and backend support it. The backend
 advertises `voteDeliveryAckVersion` through presence or status replies. Older
 backends ignore the extra fields and retain the existing transport behavior.
 Plugin messaging probes each available backend every minute because that
-transport does not use backend presence heartbeats.
+transport does not use backend presence heartbeats. Redis, MQTT, MySQL and
+sockets send a status request when a vote is queued for a backend whose
+capability is unknown, repeated about once a minute while votes wait. Backends older
+than the presence protocol answer it, which releases their queued votes.
 
 Before a capable route reports acceptance to the existing vote pipeline, the
 proxy writes the exact target server and envelope to

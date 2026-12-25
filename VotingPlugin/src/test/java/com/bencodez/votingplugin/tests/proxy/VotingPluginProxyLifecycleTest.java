@@ -651,6 +651,53 @@ class VotingPluginProxyLifecycleTest {
 	}
 
 	@Test
+	void asksUnknownBackendForItsStatusSoOlderVersionsReceiveQueuedVotes(@TempDir Path directory) throws Exception {
+		for (BungeeMethod method : new BungeeMethod[] { BungeeMethod.REDIS, BungeeMethod.MQTT, BungeeMethod.MYSQL,
+				BungeeMethod.SOCKETS }) {
+			checkUnknownBackendIsAsked(method, directory.resolve(method.name()));
+		}
+	}
+
+	private static void checkUnknownBackendIsAsked(BungeeMethod method, Path directory) throws Exception {
+		java.nio.file.Files.createDirectories(directory);
+		VotingPluginProxyTestImpl proxy = new VotingPluginProxyTestImpl();
+		proxy.setMethod(method);
+		proxy.setAvailableServers("survival", "idle");
+		GlobalMessageProxyHandler messages = mock(GlobalMessageProxyHandler.class);
+		ReliableVoteDeliveryOutboxAccess outbox = new ReliableVoteDeliveryOutboxAccess(directory.resolve("outbox.dat"));
+		setField(proxy, "globalMessageProxyHandler", messages);
+		setField(proxy, "reliableVoteDeliveryOutbox", outbox);
+		for (int vote = 0; vote < 2; vote++) {
+			org.junit.jupiter.api.Assertions.assertTrue(proxy.sendVoteEnvelopeAcceptedForTest("survival", 1,
+					VotingPluginWire.vote("Player", UUID.randomUUID().toString(), "site", 10L, true, true, "",
+							UUID.randomUUID(), false, false, 1, 1)));
+		}
+
+		org.mockito.ArgumentCaptor<JsonEnvelope> sent = org.mockito.ArgumentCaptor.forClass(JsonEnvelope.class);
+		verify(messages).sendMessage(org.mockito.ArgumentMatchers.eq("survival"),
+				org.mockito.ArgumentMatchers.anyInt(), sent.capture());
+		assertEquals(VotingPluginWire.SUB_STATUS, sent.getValue().getSubChannel());
+		org.mockito.Mockito.verifyNoMoreInteractions(messages);
+		assertEquals(2, outbox.size());
+
+		// The timer repeats the question only where votes are still waiting.
+		Method probe = VotingPluginProxy.class.getDeclaredMethod("probeReliableVoteDeliveryCapabilities");
+		probe.setAccessible(true);
+		ReflectiveAccess.invoke(probe, proxy, new Object[]{});
+		org.mockito.Mockito.verifyNoMoreInteractions(messages);
+
+		@SuppressWarnings("unchecked")
+		java.util.Map<String, Long> asked = (java.util.Map<String, Long>) field(proxy, "voteDeliveryCapabilityProbes");
+		assertEquals(1, asked.size());
+		asked.replaceAll((server, time) -> time - java.util.concurrent.TimeUnit.SECONDS.toNanos(31));
+		ReflectiveAccess.invoke(probe, proxy, new Object[]{});
+		ReflectiveAccess.invoke(probe, proxy, new Object[]{});
+		verify(messages, org.mockito.Mockito.times(2)).sendMessage(org.mockito.ArgumentMatchers.eq("survival"),
+				org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.any(JsonEnvelope.class));
+		org.mockito.Mockito.verifyNoMoreInteractions(messages);
+	}
+
+	@Test
 	void oldReliableBackendReceivesDelayRejectionThroughOneShotLegacyPath(@TempDir Path directory) throws Exception {
 		VotingPluginProxyTestImpl proxy = new VotingPluginProxyTestImpl();
 		proxy.setMethod(BungeeMethod.PLUGINMESSAGING);

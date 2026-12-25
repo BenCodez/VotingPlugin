@@ -1057,7 +1057,7 @@ public class VotingPluginMain extends AdvancedCorePlugin {
 			boolean created = com.bencodez.votingplugin.proxy.security.SharedSecretKeyFile
 					.ensure(getDataFolder().toPath().resolve("secretkey.key"));
 			if (created) getLogger().info("Created secretkey.key for VotingPlugin communication security");
-			if (!bungeeSettings.isCommunicationEncryption()) getLogger().warning(
+			if (bungeeSettings.isUseBungeecoord() && !bungeeSettings.isCommunicationEncryption()) getLogger().warning(
 					"CommunicationEncryption is disabled. Copy the proxy secretkey.key to every VotingPlugin node, enable CommunicationEncryption everywhere, and restart (recommended).");
 		} catch (java.io.IOException failure) {
 			boolean required = bungeeSettings.isCommunicationEncryption()
