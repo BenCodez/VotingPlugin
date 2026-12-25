@@ -17,6 +17,8 @@
         <maven.compiler.release>21</maven.compiler.release>
         <velocity.version>3.4.0</velocity.version>
         <neoforge.version>21.1.211</neoforge.version>
+        <!-- Never feed a previously shaded and trimmed JAR back through Shade. -->
+        <maven.jar.forceCreation>true</maven.jar.forceCreation>
     </properties>
     <build>
         <finalName>${packaged.jar.name}</finalName>
@@ -261,6 +263,59 @@
                     </execution>
                 </executions>
             </plugin>
+            <!-- Remove unused library code after Shade and before the packaged checks. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.2.0</version>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.guardsquare</groupId>
+                        <artifactId>proguard-base</artifactId>
+                        <version>7.10.0</version>
+                    </dependency>
+                </dependencies>
+                <executions>
+                    <execution>
+                        <id>shrink-libraries</id>
+                        <phase>package</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target>
+                                <property name="final" location="${project.build.directory}/${packaged.jar.name}.jar" />
+                                <property name="full" location="${project.build.directory}/untrimmed.jar" />
+                                <property name="shrunk" location="${project.build.directory}/shrunk-libraries.jar" />
+                                <property name="rhino" value="com/bencodez/votingplugin/advancedcore/rhino" />
+                                <!-- Older AdvancedCore builds still need the interpreter to report syntax errors. -->
+                                <move file="${final}" tofile="${full}" overwrite="true" />
+                                <condition property="interpreter" value=",!${rhino}/Interpreter*.class" else="">
+                                    <resourceexists>
+                                        <zipentry zipfile="${full}" name="com/bencodez/votingplugin/advancedcore/api/javascript/JavascriptPlaceholderBinder$$SyntaxErrors.class" />
+                                    </resourceexists>
+                                </condition>
+                                <delete file="${shrunk}" />
+                                <java classname="proguard.ProGuard" classpathref="maven.plugin.classpath" fork="true" failonerror="true" maxmemory="1g">
+                                    <arg value="-injars" />
+                                    <arg value="${full}(!${rhino}/optimizer/**${interpreter})" />
+                                    <arg value="-outjars" />
+                                    <arg value="${shrunk}" />
+                                    <arg value="-libraryjars" />
+                                    <arg value="${java.home}/jmods(!**.jar;!module-info.class)" />
+                                    <arg value="-libraryjars" />
+                                    <arg value="${toString:maven.compile.classpath}" />
+                                    <arg value="@${project.basedir}/src/build/shrink-libraries.pro" />
+                                </java>
+                                <zip destfile="${final}" encoding="UTF-8" level="9" duplicate="fail" zip64Mode="as-needed">
+                                    <zipfileset src="${full}" includes="META-INF/MANIFEST.MF" />
+                                    <!-- The annotations are compile-time only. -->
+                                    <zipfileset src="${full}" excludes="META-INF/MANIFEST.MF,${rhino}/**/*.class,redis/clients/**/*.class,org/json/**/*.class,org/mozilla/classfile/*.class,org/jetbrains/annotations/**,org/intellij/lang/annotations/**" />
+                                    <zipfileset src="${shrunk}" includes="${rhino}/**/*.class,redis/clients/**/*.class,org/json/**/*.class,org/mozilla/classfile/*.class" />
+                                </zip>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
@@ -283,6 +338,7 @@
                             <reportsDirectory>${project.build.directory}/packaged-artifact-reports</reportsDirectory>
                             <systemPropertyVariables>
                                 <votingplugin.packagedJar>${project.build.directory}/${packaged.jar.name}.jar</votingplugin.packagedJar>
+                                <votingplugin.untrimmedJar>${project.build.directory}/untrimmed.jar</votingplugin.untrimmedJar>
                             </systemPropertyVariables>
                         </configuration>
                     </execution>

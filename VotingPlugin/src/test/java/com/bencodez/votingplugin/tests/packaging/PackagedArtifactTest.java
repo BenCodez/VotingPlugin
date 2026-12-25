@@ -84,6 +84,60 @@ public class PackagedArtifactTest {
                 Files.size(artifactPath));
     }
 
+    @Test
+    void shrunkLibrariesKeepEverythingThePluginCalls() throws Exception {
+        String rhino = "com/bencodez/votingplugin/advancedcore/rhino/";
+        try (JarFile artifact = new JarFile(packagedJar().toFile())) {
+            var missing = new ClassLinks(artifact).missing(name -> name.startsWith(rhino)
+                    || name.startsWith("redis/clients/") || name.startsWith("org/json/")
+                    || name.startsWith("org/mozilla/"));
+            assertEquals(java.util.Set.of(), missing);
+            assertNull(artifact.getEntry(rhino + "optimizer/Codegen.class"), "Rhino's compiler is never used");
+            assertNull(artifact.getEntry("redis/clients/jedis/UnifiedJedis.class"), "Unused Jedis client");
+        }
+    }
+
+    @Test
+    void trimmingLeavesEveryOtherFileUnchanged() throws Exception {
+        try (JarFile before = new JarFile(untrimmedJar().toFile());
+                JarFile after = new JarFile(packagedJar().toFile())) {
+            for (JarEntry entry : java.util.Collections.list(before.entries())) {
+                String name = entry.getName();
+                boolean trimmed = name.startsWith("com/bencodez/votingplugin/advancedcore/rhino/")
+                        || name.startsWith("redis/clients/") || name.startsWith("org/json/")
+                        || name.startsWith("org/mozilla/") || name.startsWith("org/jetbrains/annotations/")
+                        || name.startsWith("org/intellij/lang/annotations/");
+                if (entry.isDirectory() || trimmed && name.endsWith(".class")) continue;
+                assertNotNull(after.getEntry(name), "Trimming removed " + name);
+                try (var expected = before.getInputStream(entry);
+                        var actual = after.getInputStream(after.getEntry(name))) {
+                    assertArrayEquals(expected.readAllBytes(), actual.readAllBytes(), name);
+                }
+            }
+        }
+    }
+
+    @Test
+    void packagedScriptParserHandlesValidAndInvalidScripts() throws Exception {
+        URL jar = packagedJar().toUri().toURL();
+        URL bukkit = org.bukkit.OfflinePlayer.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { jar, bukkit },
+                ClassLoader.getPlatformClassLoader())) {
+            var bind = loader.loadClass("com.bencodez.votingplugin.advancedcore.api.javascript.JavascriptPlaceholderBinder")
+                    .getDeclaredMethod("bind", String.class, java.util.function.Function.class,
+                            java.util.function.BiConsumer.class);
+            bind.setAccessible(true);
+            java.util.function.Function<String, String> resolver = name -> "Ben";
+            java.util.function.BiConsumer<String, Object> ignore = (name, value) -> { };
+            assertEquals("/a/g.test(`Ben`) || 'Ben' == \"Ben\"; // %name%",
+                    bind.invoke(null, "/a/g.test(`%name%`) || '%name%' == \"%name%\"; // %name%", resolver, ignore));
+            var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> bind.invoke(null, "if ( %name%", resolver, ignore));
+            assertEquals("Unable to safely parse JavaScript containing placeholders: "
+                    + "missing ) after condition (AdvancedCore#1)", failure.getCause().getMessage());
+        }
+    }
+
     private static boolean sqlitePayload(String name) {
         String path = "/" + name.toLowerCase(java.util.Locale.ROOT);
         return path.contains("/org/sqlite/") || path.startsWith("/meta-inf/maven/org.xerial/sqlite-jdbc/")
@@ -191,7 +245,7 @@ public class PackagedArtifactTest {
 
     @Test
     void packagedRedisClientLinksWithModuleApis() throws Exception {
-        URL jar = packagedJar().toUri().toURL();
+        URL jar = untrimmedJar().toUri().toURL();
         URL platformSlf4j = org.slf4j.Logger.class.getProtectionDomain().getCodeSource().getLocation();
         try (URLClassLoader loader = new URLClassLoader(new URL[] { jar, platformSlf4j },
                 ClassLoader.getPlatformClassLoader())) {
@@ -207,7 +261,7 @@ public class PackagedArtifactTest {
         Path selected = Path.of(redis.clients.jedis.Jedis.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI());
         try (JarFile dependency = new JarFile(selected.toFile());
-                JarFile artifact = new JarFile(packagedJar().toFile())) {
+                JarFile artifact = new JarFile(untrimmedJar().toFile())) {
             // MultiDbClient differs across the 8.0.1/8.0.2 patch boundary; Jedis alone does not.
             for (String name : java.util.List.of("redis/clients/jedis/Jedis.class",
                     "redis/clients/jedis/JedisPool.class", "redis/clients/jedis/MultiDbClient.class")) {
@@ -341,6 +395,12 @@ public class PackagedArtifactTest {
                     .invoke(null, clientDirectory, issued);
             assertNotNull(credentialStoreType.getMethod("load", Path.class).invoke(null, clientDirectory));
         }
+    }
+
+    /** The shaded JAR as it was before unused library code was removed. */
+    private static Path untrimmedJar() {
+        packagedJar();
+        return Path.of(System.getProperty("votingplugin.untrimmedJar"));
     }
 
     private static Path packagedJar() {

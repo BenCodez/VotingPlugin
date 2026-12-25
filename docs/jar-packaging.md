@@ -25,6 +25,22 @@ but real service descriptors, platform entry points, relocated Rhino,
 and required runtime resources remain packaged.
 These are small conservative optimizations, not removal of supported features.
 
+## Trimmed libraries
+
+After shading, ProGuard removes unused code from the bundled Rhino, Jedis and
+`org.json` classes. AdvancedCore only parses scripts with Rhino, and VotingPlugin
+uses a small part of Jedis. Nothing is renamed or optimized. All plugin,
+AdvancedCore and SimpleAPI classes, and every other library, keep their original
+bytes. Rules are in `VotingPlugin/src/build/shrink-libraries.pro`.
+
+Rhino's interpreter is also removed when the embedded AdvancedCore reports
+syntax errors without it. Older AdvancedCore builds keep it.
+
+`PackagedArtifactTest` fails if any class in the JAR refers to a class, method or
+field missing from these libraries. Code that reaches them by name through
+reflection is not detected, so add a `-keep` rule for it. The build JDK needs its
+`jmods` directory.
+
 ## External SQLite JDBC ownership
 
 VotingPlugin does not ship SQLite JDBC classes, native libraries, or nested
