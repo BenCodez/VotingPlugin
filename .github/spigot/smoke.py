@@ -21,6 +21,7 @@ import yaml
 import control
 import features
 import identity
+import older
 import rollovers
 
 from platforms import HOST, ROOT, database, download, install_backend, install_proxy, write
@@ -579,6 +580,10 @@ def main(suite):
         stages["Concurrent VotifierPlus"] = lambda: features.network_votes(server, configure, verify, True)
         stages["External Control"] = lambda: control.external(server, configure, verify, install_backend)
         stages["Control startup failures"] = lambda: control.host_failures(server, configure, verify, install_backend)
+    elif suite == "velocity":
+        for method in older.METHODS:
+            stages["7.1.1 backend " + method] = (
+                lambda method=method: older.backend(server, configure, verify, SITES, method))
     if suite == "standalone":
         stages["Calendar boundaries"] = lambda: rollovers.run(server, configure, verify, suite)
     elif suite in ("velocity", "bungee"):
