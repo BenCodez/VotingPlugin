@@ -142,6 +142,7 @@ public abstract class VotingPluginProxy {
 	private final Set<String> reliableVoteDelayRejectionServers = ConcurrentHashMap.newKeySet();
 	private final Set<String> legacyVoteDeliveryServers = ConcurrentHashMap.newKeySet();
 	private final Set<String> rejectedLegacyVoteDeliveries = ConcurrentHashMap.newKeySet();
+	private final Map<String, Long> voteDeliveryCapabilityProbes = new ConcurrentHashMap<>();
 	private ReliableVoteDeliveryOutbox reliableVoteDeliveryOutbox;
 	private final Map<String, long[]> outboxRejectionReports = new ConcurrentHashMap<>();
 	private boolean pluginMessageStopped;
@@ -955,6 +956,7 @@ public abstract class VotingPluginProxy {
 			}
 			if (!reliable) {
 				debug("Vote delivery remains queued until backend capability negotiation completes for " + server);
+				probeUnknownVoteDeliveryCapability(server);
 				return true;
 			}
 			JsonEnvelope requested = VotingPluginWire.requestVoteDeliveryAcknowledgement(envelope);
@@ -1183,8 +1185,35 @@ public abstract class VotingPluginProxy {
 		return server.trim().toLowerCase(Locale.ROOT) + '\u0000' + subChannel + '\u0000' + voteId;
 	}
 
+	/**
+	 * Backends older than the presence protocol never announce themselves, so votes queued for
+	 * them would wait forever. They do answer Status, which marks them as legacy and releases the
+	 * queue. Ask at most once per interval, and only while votes are waiting.
+	 */
+	private void probeUnknownVoteDeliveryCapability(String server) {
+		GlobalMessageProxyHandler handler = globalMessageProxyHandler;
+		if (handler == null || server == null || method == BungeeMethod.PLUGINMESSAGING || method == BungeeMethod.HTTP
+				|| supportsReliableVoteDelivery(server) || isLegacyVoteDelivery(server)) return;
+		long now = System.nanoTime();
+		String key = server.trim().toLowerCase(Locale.ROOT);
+		Long previous = voteDeliveryCapabilityProbes.get(key);
+		// Half the timer interval, so a timer tick is never skipped by scheduling jitter.
+		if (previous != null
+				&& now - previous < TimeUnit.SECONDS.toNanos(VOTE_DELIVERY_CAPABILITY_PROBE_SECONDS / 2)) return;
+		voteDeliveryCapabilityProbes.put(key, now);
+		handler.sendMessage(server, 1, VotingPluginWire.status(server, UUID.randomUUID()));
+	}
+
 	private void probeReliableVoteDeliveryCapabilities() {
-		if (method != BungeeMethod.PLUGINMESSAGING || globalMessageProxyHandler == null) return;
+		if (method != BungeeMethod.PLUGINMESSAGING) {
+			ReliableVoteDeliveryOutbox outbox = reliableVoteDeliveryOutbox;
+			if (outbox == null) return;
+			Set<String> waiting = new LinkedHashSet<>();
+			for (ReliableVoteDeliveryOutbox.Entry entry : outbox.snapshot()) waiting.add(entry.server());
+			waiting.forEach(this::probeUnknownVoteDeliveryCapability);
+			return;
+		}
+		if (globalMessageProxyHandler == null) return;
 		int delay = 1;
 		for (String server : getAllAvailableServers()) {
 			// Plugin messaging requires an active player connection to carry the
