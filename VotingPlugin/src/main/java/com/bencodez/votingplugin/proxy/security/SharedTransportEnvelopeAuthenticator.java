@@ -188,14 +188,23 @@ public final class SharedTransportEnvelopeAuthenticator {
 		return withAuthenticationFields(envelope, sender, timestamp, messageId, mac);
 	}
 
-	public synchronized Verification verify(JsonEnvelope envelope, Domain domain, String destination) {
+	public Verification verify(JsonEnvelope envelope, Domain domain, String destination) {
+		return verifyAuthorized(envelope, domain, destination, Verification::envelope);
+	}
+
+	/** Authorize and decode before committing replay state. The callback must be local and side-effect free. */
+	public synchronized Verification verifyAuthorized(JsonEnvelope envelope, Domain domain, String destination,
+			java.util.function.Function<Verification, JsonEnvelope> authorize) {
 		if (envelope == null) return Verification.rejected(Rejection.MALFORMED);
 		Objects.requireNonNull(domain, "domain");
 		Map<String, String> fields = envelope.getFields();
 		boolean anyAuthenticationField = fields.containsKey(K_VERSION) || fields.containsKey(K_SENDER)
 				|| fields.containsKey(K_TIMESTAMP) || fields.containsKey(K_MESSAGE_ID) || fields.containsKey(K_MAC);
 		if (!anyAuthenticationField) {
-			if (mode == Mode.COMPATIBILITY) return Verification.accepted(envelope, true);
+			if (mode == Mode.COMPATIBILITY) {
+				JsonEnvelope decoded = authorize.apply(Verification.accepted(envelope, true));
+				return decoded == null ? Verification.rejected(Rejection.INVALID) : Verification.accepted(decoded, true);
+			}
 			return Verification.rejected(Rejection.MISSING);
 		}
 		String version = fields.get(K_VERSION);
@@ -229,13 +238,15 @@ public final class SharedTransportEnvelopeAuthenticator {
 		pruneExpired(now);
 		if (acceptedMessages.containsKey(parsedMessageId)) return Verification.rejected(Rejection.REPLAY);
 		if (acceptedMessages.size() >= maxReplayEntries) return Verification.rejected(Rejection.CAPACITY);
+		JsonEnvelope decoded = authorize.apply(Verification.accepted(stripAuthenticationFields(envelope), false));
+		if (decoded == null) return Verification.rejected(Rejection.INVALID);
 		// Retain the nonce for the envelope's complete acceptance window. A sender may
 		// legitimately be ahead by MAX_CLOCK_SKEW_MILLIS, so retention measured from
 		// local acceptance time would otherwise leave a second replay window.
 		long expiresAt = replayExpiry(timestamp);
 		acceptedMessages.put(parsedMessageId, expiresAt);
 		expiryOrder.add(new ReplayEntry(parsedMessageId, expiresAt));
-		return Verification.accepted(stripAuthenticationFields(envelope), false);
+		return Verification.accepted(decoded, false);
 	}
 
 	public synchronized int replayEntryCount() {

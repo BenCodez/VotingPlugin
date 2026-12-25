@@ -31,6 +31,12 @@ public class PackagedArtifactTest {
     private static final long ARTIFACT_SIZE_TARGET_BYTES = 10L * 1024L * 1024L;
 
     @Test
+    void nativeBrokerIngressLinksAgainstMinecraftProvidedGson() throws Exception {
+        com.bencodez.votingplugin.tests.neoforge.NeoForgePlatformGsonTest.verify(
+                packagedJar().toUri().toURL(), true);
+    }
+
+    @Test
     void containsOneRelocatedRuntimeWithoutUnusedHttpCrypto() throws Exception {
         Path artifactPath = packagedJar();
         try (JarFile artifact = new JarFile(artifactPath.toFile())) {
@@ -349,6 +355,56 @@ public class PackagedArtifactTest {
             Class<?> redisClient = Class.forName("redis.clients.jedis.RedisClient", true, loader);
             try (AutoCloseable client = (AutoCloseable) redisClient.getMethod("create").invoke(null)) {
                 assertTrue(Class.forName("redis.clients.jedis.UnifiedJedis", true, loader).isInstance(client));
+            }
+        }
+    }
+
+    @Test
+    void neoForgeMysqlUsesTheExternalDriver() throws Exception {
+        try (JarFile artifact = new JarFile(packagedJar().toFile())) {
+            assertTrue(artifact.stream().map(JarEntry::getName).noneMatch(name -> name.startsWith("com/mysql/")
+                    || name.contains("/mariadb/") || name.equals("META-INF/services/java.sql.Driver")),
+                    "MySQLDriver supplies the database drivers");
+        }
+        URL platformSlf4j = org.slf4j.Logger.class.getProtectionDomain().getCodeSource().getLocation();
+        URL driver = com.mysql.cj.jdbc.Driver.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[] {packagedJar().toUri().toURL(), platformSlf4j, driver},
+                ClassLoader.getPlatformClassLoader())) {
+            Class<?> settings = Class.forName(
+                    "com.bencodez.votingplugin.neoforge.NeoForgeProxyTransportConfiguration$Mysql", true, loader);
+            var constructor = settings.getDeclaredConstructors()[0];
+            constructor.setAccessible(true);
+            Object configuration = constructor.newInstance("db.example", 3306, "fixture", "", "", false, false, 1);
+            Class<?> source = Class.forName("com.bencodez.votingplugin.neoforge.NeoForgeMysqlDataSource", true, loader);
+            var open = source.getDeclaredMethod("open", settings);
+            open.setAccessible(true);
+            try (AutoCloseable pool = (AutoCloseable) open.invoke(null, configuration)) {
+                assertNotNull(pool);
+            }
+        }
+    }
+
+    @Test
+    void packagedProxySqlDriverSelectionKeepsExternalMariaDbIdentity() throws Exception {
+        // Shade must not rewrite the driver name in plugin or shaded SDK classes.
+        try (URLClassLoader loader = new URLClassLoader(new URL[] {packagedJar().toUri().toURL()},
+                ClassLoader.getPlatformClassLoader())) {
+            Class<?> installer = Class.forName(
+                    "com.bencodez.votingplugin.proxy.velocity.VelocityDatabaseDriverInstaller", true, loader);
+            var field = installer.getDeclaredField("MARIADB");
+            field.setAccessible(true);
+            assertTrue("org.mariadb.jdbc.Driver".equals(field.get(null)),
+                    "Velocity must probe the external MariaDB driver");
+        }
+        try (JarFile artifact = new JarFile(packagedJar().toFile())) {
+            for (String path : new String[] {
+                    "com/bencodez/votingplugin/simpleapi/sql/mysql/ConnectionManager.class",
+                    "com/bencodez/votingplugin/control/NetworkHealthStorageFacts.class"}) {
+                var entry = artifact.getEntry(path);
+                assertNotNull(entry, "Missing packaged driver-selection class: " + path);
+                String bytes = new String(artifact.getInputStream(entry).readAllBytes(), StandardCharsets.ISO_8859_1);
+                assertTrue(bytes.contains("org.mariadb.jdbc.Driver"),
+                        "Proxy SQL must retain the external MariaDB driver identity: " + path);
             }
         }
     }

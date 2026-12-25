@@ -96,6 +96,7 @@ import com.bencodez.votingplugin.proxy.presence.BackendPlayerPresenceTracker;
 import com.bencodez.votingplugin.proxy.presence.PlayerPresence;
 import com.bencodez.votingplugin.proxy.redis.VotingPluginRedisChannels;
 import com.bencodez.votingplugin.proxy.security.SharedTransportEnvelopeAuthenticator;
+import com.bencodez.votingplugin.proxy.security.ProxyOriginEnvelopeSignature;
 import com.bencodez.votingplugin.proxy.security.SharedTransportEnvelopeAuthenticator.Domain;
 import com.bencodez.votingplugin.proxy.security.SharedTransportEnvelopeAuthenticator.Mode;
 import com.bencodez.votingplugin.proxy.security.TransportEnvelopeEncryption;
@@ -135,6 +136,7 @@ public abstract class VotingPluginProxy {
 	private static final String FORWARDED_QUEUE_TOTALS_PREFIX = "\u0000VP-FWD:";
 	private static final int FINAL_SHUTDOWN_PERSISTENCE_ATTEMPTS = 3;
 	private static final String REWARD_JOURNAL_TARGET_PREFIX = "__vp_reward_target__:";
+	private TotalsRevisionSequence totalsRevisions;
 	private final Map<UUID, LiveVoteRetryState> liveVoteRetries = new LinkedHashMap<>();
 	private final Map<UUID, MultiProxyVoteRetry> multiProxyVoteRetries = new LinkedHashMap<>();
 	private final LinkedHashMap<UUID, Boolean> completedMultiProxyVotes = new LinkedHashMap<>();
@@ -163,6 +165,7 @@ public abstract class VotingPluginProxy {
 		private ArrayList<Column> totalsInput;
 		private boolean votePartyApplied;
 		private boolean totalsApplied;
+		private boolean localProxyOrigin;
 		private final Set<String> broadcastForwardedServers = new LinkedHashSet<>();
 		private final Set<String> deliveredRewardServers = new LinkedHashSet<>();
 		private final Map<String, OfflineBungeeVote> rewardStates = new LinkedHashMap<>();
@@ -214,6 +217,7 @@ public abstract class VotingPluginProxy {
 		private int attempts;
 		private boolean scheduled;
 		private Phase phase = Phase.EXECUTE;
+		private boolean legacyWithoutSender;
 
 		private MultiProxyVoteRetry(String player, String service, boolean realVote, boolean timeQueue, long queueTime,
 				VoteTotalsSnapshot totals, String uuid, UUID voteId, String origin, boolean delayValidated,
@@ -267,6 +271,11 @@ public abstract class VotingPluginProxy {
 
 	private HashMap<String, ClientHandler> clientHandles;
 	private volatile Map<String, SharedTransportEnvelopeAuthenticator> socketAuthenticators = Map.of();
+	private Map<String, ProxyOriginEnvelopeSignature> proxyOriginSigners = Map.of();
+	private String installedProxyName;
+	// A shared-key ingress cannot later lend its admitted work proxy-only authority.
+	// Retain this history across soft reloads, including disabling the listener.
+	private boolean sharedMultiProxyIngressSeen;
 
 	private SocketHandler socketHandler;
 	private HttpProxyTransportServer httpTransportServer;
@@ -976,6 +985,18 @@ public abstract class VotingPluginProxy {
 		if (method == BungeeMethod.PLUGINMESSAGING) return sendPluginMessageServerNow(server, envelope);
 		GlobalMessageProxyHandler handler = globalMessageProxyHandler;
 		if (handler == null) return false;
+		boolean signedTarget;
+		synchronized (transportSecurityLock) { signedTarget = proxyOriginSigners.containsKey(server); }
+		if (signedTarget) {
+			// The legacy router has a void contract. Preserve the actual final
+			// publisher's refusal rather than retiring the only cached owner.
+			switch (method) {
+			case MYSQL: return sendMysqlEnvelopeServer(server, envelope);
+			case REDIS: return sendRedisEnvelopeServer(server, envelope);
+			case MQTT: return sendMqttEnvelopeServer(server, envelope);
+			default: break;
+			}
+		}
 		handler.sendMessage(server, delay, envelope);
 		return true;
 	}
@@ -1960,6 +1981,14 @@ public abstract class VotingPluginProxy {
 
 	public abstract String getUUID(String playerName);
 
+	/** Vote processing holds this proxy's monitor, so revisions follow the order totals are committed. */
+	private long nextTotalsRevision() {
+		if (totalsRevisions == null)
+			totalsRevisions = new TotalsRevisionSequence(
+					new File(getDataFolderPlugin(), "ProxyTotalsRevision.dat").toPath(), System::currentTimeMillis, this::warn);
+		return totalsRevisions.next();
+	}
+
 	private int getValue(ArrayList<Column> cols, String column, int toAdd) {
 		for (Column d : cols) {
 			if (d.getName().equalsIgnoreCase(column)) {
@@ -2135,7 +2164,7 @@ public abstract class VotingPluginProxy {
 		sharedTransportAuthenticationFailureLogged.set(false);
 		sharedTransportCompatibilityWarningLogged.set(false);
 		communicationEncryptionFailureLogged.set(false);
-		installTransportSecurity(initialAuthenticator, createCommunicationEncryption());
+		installTransportSecurity(initialAuthenticator, createCommunicationEncryption(), createProxyOriginSigners(method));
 		warnUnsupportedDedicatedVotingProxyMode();
 		uuidPlayerNameCache = getProxyMySQL().getRowsUUIDNameQuery();
 
@@ -2793,7 +2822,54 @@ public abstract class VotingPluginProxy {
 
 	public abstract void loadTaskTimer(Runnable runnable, long delaySeconds, long repeatSeconds);
 
+
+	/** Legacy senders cannot retry a receiver-generated ID. Hand partial effects to the timed queue. */
+	private synchronized void receiveLegacyForward(String player, String service, boolean realVote, boolean timeQueue,
+			long queueTime, VoteTotalsSnapshot text, String uuid) {
+		if (runtimeReplacementPrepared) throw new VoteRetryException();
+		UUID id = UUID.randomUUID();
+		long time = queueTime == 0L ? System.currentTimeMillis() : queueTime;
+		VoteTotalsSnapshot forwarded = text == null ? null : VoteTotalsSnapshot.parseStorage(text.toStorageString());
+		if (forwarded != null) forwarded.setLocalProxyOrigin(false);
+		if (multiProxyVoteRetries.size() >= MAX_MULTI_PROXY_VOTE_RETRIES) {
+			if (!retainForwardedVoteOverflow(player, service, realVote, forwarded, uuid, id, time,
+					"", false, false, -1L)) throw new VoteRetryException();
+			if (!scheduleQueuedVoteReplay()) logSevere("Legacy overflow retained for replay after scheduler recovery");
+			return;
+		}
+		if (vote(player, service, realVote, timeQueue, time, forwarded, uuid, null, id,
+				false, false, false, -1L) != QueuedVoteResult.RETRY) return;
+
+		LiveVoteRetryState retry = liveVoteRetries.get(id);
+		VoteTimeQueue row = retry == null ? new VoteTimeQueue(id, player, service, time)
+				: snapshotIncomingVoteForRestart(new PendingIncomingVote(id, player, service, time));
+		if (retry == null) {
+			row.setUuid(uuid);
+			row.setRealVote(realVote);
+		}
+		if ((retry == null || retry.totals == null) && forwarded != null) row.setTotals(forwarded.toStorageString());
+		row.setCanonicalOccurrenceTime(-1L);
+		if (retainIncomingVoteForRestart(row)) {
+			if (retry != null) retry.queuedVote = findQueuedVote(id);
+			if (!scheduleQueuedVoteReplay()) logSevere("Legacy vote retained for replay after scheduler recovery");
+			return;
+		}
+		// If both journal stores failed, reuse bounded live retries without creating another vote ID.
+		MultiProxyVoteRetry pending = new MultiProxyVoteRetry(player, service, realVote, timeQueue, time,
+				forwarded, uuid, id, "", false, false, -1L);
+		pending.legacyWithoutSender = true;
+		multiProxyVoteRetries.put(id, pending);
+		scheduleMultiProxyVoteRetry(pending, true, "legacy handoff");
+	}
+
 	public void loadMultiProxySupport() {
+		synchronized (transportSecurityLock) {
+			if (usesSharedMultiProxyIngress()) {
+				if (!proxyOriginSigners.isEmpty())
+					throw new IllegalStateException("Proxy origin signing cannot use shared-key multi-proxy ingress");
+				sharedMultiProxyIngressSeen = true;
+			}
+		}
 		if (multiProxyHandler != null) {
 			multiProxyHandler.close();
 		}
@@ -2954,8 +3030,7 @@ public abstract class VotingPluginProxy {
 			@Override
 			public void triggerVote(String player, String service, boolean realVote, boolean timeQueue, long queueTime,
 					VoteTotalsSnapshot text, String uuid) {
-				// Origin-less forwarding cannot establish an original canonical occurrence.
-				vote(player, service, realVote, timeQueue, queueTime, text, uuid, null, null, false, false, -1L);
+				receiveLegacyForward(player, service, realVote, timeQueue, queueTime, text, uuid);
 			}
 
 			@Override
@@ -3022,6 +3097,12 @@ public abstract class VotingPluginProxy {
 	protected synchronized void receiveMultiProxyVote(String player, String service, boolean realVote,
 			boolean timeQueue, long queueTime, VoteTotalsSnapshot totals, String uuid, UUID wireVoteId, String origin,
 			boolean delayValidated, boolean delayValidationKnown) {
+		// A shared membership key cannot assert locally admitted provenance. Clone
+		// the decoded totals so no later cache/overflow path retains a wire claim.
+		if (totals != null) {
+			totals = VoteTotalsSnapshot.parseStorage(totals.toStorageString());
+			totals.setLocalProxyOrigin(false);
+		}
 		receiveMultiProxyVote(player, service, realVote, timeQueue, queueTime, totals, uuid, wireVoteId, origin,
 				delayValidated, delayValidationKnown, queueTime);
 	}
@@ -3079,7 +3160,8 @@ public abstract class VotingPluginProxy {
 		return getVoteCacheHandler().addTimeVoteToCache(queued);
 	}
 
-	private static String[] decodeForwardedQueueTotals(String encoded) {
+	/** Shared legacy-storage decoder for replay and cache trust-boundary normalization. */
+	public static String[] decodeForwardedQueueTotals(String encoded) {
 		if (encoded == null || !encoded.startsWith(FORWARDED_QUEUE_TOTALS_PREFIX)) {
 			return new String[] { "true", encoded == null ? "" : encoded };
 		}
@@ -3132,6 +3214,11 @@ public abstract class VotingPluginProxy {
 					retry.totals, retry.uuid, retained != null && retained.isDelayRejected() ? retained : null,
 					retry.voteId, retry.delayValidated, retry.delayValidationKnown);
 			if (result == QueuedVoteResult.RETRY) throw new VoteRetryException();
+			if (retry.legacyWithoutSender) {
+				// No remote sender knows this ID or can retire a completion receipt.
+				multiProxyVoteRetries.remove(retry.voteId);
+				return;
+			}
 			VoteTimeQueue deferred = findUnprocessedQueuedVote(retry.voteId);
 			if (deferred != null && (retry.timeQueue || deferred.isDelayRejected())) {
 				retry.phase = MultiProxyVoteRetry.Phase.PERSIST_DEFERRED_RECEIPT;
@@ -3677,6 +3764,10 @@ public abstract class VotingPluginProxy {
 				if (!liveVoteRetries.containsKey(voteId)) {
 					MultiProxyVoteRetry retry = multiProxyVoteRetries.get(voteId);
 					if (retry != null) {
+						if (retry.legacyWithoutSender) {
+							multiProxyVoteRetries.remove(voteId);
+							continue;
+						}
 						VoteTimeQueue deferred = findUnprocessedQueuedVote(voteId);
 						retry.phase = deferred != null && deferred.isDelayRejected()
 								? MultiProxyVoteRetry.Phase.PERSIST_DEFERRED_RECEIPT
@@ -4287,13 +4378,15 @@ public abstract class VotingPluginProxy {
 		SharedTransportEnvelopeAuthenticator replacementAuthenticator = createSharedTransportAuthenticator(
 				configuredMethod);
 		TransportEnvelopeEncryption replacementEncryption = createCommunicationEncryption();
+		Map<String, ProxyOriginEnvelopeSignature> replacementOriginSigners = createProxyOriginSigners(configuredMethod);
 		synchronized (this) {
 			if (method == BungeeMethod.PLUGINMESSAGING && configuredMethod != method
 					&& pluginMessageDispatcher.hasPendingEffects())
 				throw new IllegalStateException("Queued plugin-message controls must settle before changing transport");
-			method = retainHttpForPendingDeliveries(configuredMethod);
+			BungeeMethod replacementMethod = retainHttpForPendingDeliveries(configuredMethod);
+			installTransportSecurity(replacementAuthenticator, replacementEncryption, replacementOriginSigners);
+			method = replacementMethod;
 		}
-		installTransportSecurity(replacementAuthenticator, replacementEncryption);
 		sharedTransportAuthenticationFailureLogged.set(false);
 		sharedTransportCompatibilityWarningLogged.set(false);
 		warnIfSharedTransportCompatibilityMode(replacementAuthenticator);
@@ -4323,9 +4416,178 @@ public abstract class VotingPluginProxy {
 		}
 	}
 
-	private void installTransportSecurity(SharedTransportEnvelopeAuthenticator authenticator,
-			TransportEnvelopeEncryption encryption) {
+	/** Capture optional per-target proxy-only keys before replacing active transport security. */
+	private Map<String, ProxyOriginEnvelopeSignature> createProxyOriginSigners(BungeeMethod selected) {
+		if (selected != BungeeMethod.MYSQL && selected != BungeeMethod.REDIS && selected != BungeeMethod.MQTT) return Map.of();
+		Map<String, ProxyOriginEnvelopeSignature> result = new HashMap<>();
+		Collection<String> servers = getConfig().getSpigotServers();
+		if (servers == null) return Map.of();
+		for (String server : servers) {
+			Map<String, Object> entry = getConfig().getSpigotServerConfiguration(server);
+			if (entry == null || !entry.containsKey("ProxySigningKeyFile")) continue;
+			ProxyOriginEnvelopeSignature.validateIdentities(getConfig().getProxyServerName(), server);
+			Object setting = entry.get("ProxySigningKeyFile");
+			if (!(setting instanceof String value) || value.isBlank())
+				throw new IllegalArgumentException("Invalid ProxySigningKeyFile setting");
+			Path root = getDataFolderPlugin().toPath().toAbsolutePath().normalize();
+			Path path = root.resolve(value).normalize();
+			if (!path.startsWith(root)) throw new IllegalArgumentException("Proxy signing key outside data directory");
+			try { result.put(server, ProxyOriginEnvelopeSignature.loadSigner(path)); }
+			catch (IOException unavailable) { throw new IllegalStateException("Proxy origin signing key unavailable"); }
+		}
+		requireProxyOriginIngressPolicy(result);
+		return Map.copyOf(result);
+	}
+
+	private boolean usesSharedMultiProxyIngress() {
+		return getConfig().getMultiProxySupport();
+	}
+
+	private void requireProxyOriginIngressPolicy(Map<String, ProxyOriginEnvelopeSignature> signers) {
+		if (signers.isEmpty()) return;
+		requireProxyPrivateVoteCacheForSigning();
 		synchronized (transportSecurityLock) {
+			if (sharedMultiProxyIngressSeen || usesSharedMultiProxyIngress())
+				throw new IllegalStateException("Proxy origin signing cannot use shared-key multi-proxy ingress");
+		}
+	}
+
+	private void requireProxyPrivateVoteCacheForSigning() {
+		// A shared SQL row can be copied to a different target or resurrected
+		// after consumption. A signature over its fields cannot prove ownership.
+		// Check the actual immutable cache mode as well as prospective settings:
+		// a soft configuration edit does not replace an existing SQL owner.
+		VoteCacheHandler cache = voteCacheHandler;
+		if (getConfig().getVoteCacheUseMySQL() || cache != null && cache.usesMySQLStorage())
+			throw new IllegalStateException("Proxy origin signing requires proxy-private vote cache storage");
+	}
+
+	private static JsonEnvelope localAdmissionRecord(UUID id, String player, String uuid, String service,
+			long time, boolean real, boolean onlineKnown, boolean online, boolean delayKnown, boolean delay,
+			VoteTotalsSnapshot totals) {
+		VoteTotalsSnapshot values = VoteTotalsSnapshot.parseStorage(totals.toStorageString());
+		values.setLocalProxyOrigin(false);
+		return JsonEnvelope.builder("ProxyLocalAdmissionV1").put("id", id == null ? "" : id.toString())
+				.put("player", player == null ? "" : player).put("uuid", uuid == null ? "" : uuid)
+				.put("service", service == null ? "" : service).put("time", time).put("real", real)
+				.put("onlineKnown", onlineKnown).put("online", online)
+				// Storage normalizes unknown/unvalidated into explicit false; neither authorizes bypass.
+				.put("delay", delayKnown && delay).put("totals", values.toStorageString()).build();
+	}
+
+	private void stampLocalOriginTotals(UUID id, String player, String uuid, String service, long time,
+			boolean real, boolean onlineKnown, boolean online, boolean delayKnown, boolean delay,
+			VoteTotalsSnapshot totals, boolean locallyAdmitted) {
+		totals.setLocalProxyOrigin(false);
+		if (!locallyAdmitted) return;
+		synchronized (transportSecurityLock) {
+			// One captured proxy-only key attests local origin for this proxy. Its
+			// configured target name is an identifier, never a path to load from data.
+			var issuer = proxyOriginSigners.entrySet().stream().sorted(Map.Entry.comparingByKey()).findFirst();
+			if (issuer.isEmpty()) return;
+			var entry = issuer.get();
+			String proof = entry.getValue().admissionProof(localAdmissionRecord(id, player, uuid, service, time,
+					real, onlineKnown, online, delayKnown, delay, totals), activeProxyName(), entry.getKey());
+			totals.setLocalProxyOrigin(true);
+			totals.setLocalOriginProof(Base64.getUrlEncoder().withoutPadding()
+					.encodeToString(entry.getKey().getBytes(StandardCharsets.UTF_8)) + "." + proof);
+		}
+	}
+
+	private boolean hasLocalOriginProof(UUID id, String player, String uuid, String service, long time,
+			boolean real, boolean onlineKnown, boolean online, boolean delayKnown, boolean delay,
+			VoteTotalsSnapshot totals) {
+		if (id == null || !totals.isLocalProxyOrigin()) return false;
+		String proof = totals.getLocalOriginProof();
+		int separator = proof.indexOf('.');
+		if (separator <= 0 || proof.length() > 1024) return false;
+		try {
+			String issuer = new String(Base64.getUrlDecoder().decode(proof.substring(0, separator)), StandardCharsets.UTF_8);
+			synchronized (transportSecurityLock) {
+				ProxyOriginEnvelopeSignature authority = proxyOriginSigners.get(issuer);
+				return authority != null && authority.acceptsAdmissionProof(localAdmissionRecord(id, player, uuid, service,
+						time, real, onlineKnown, online, delayKnown, delay, totals), activeProxyName(), issuer,
+						proof.substring(separator + 1));
+			}
+		} catch (IllegalArgumentException invalid) { return false; }
+	}
+
+	private boolean hasLocalOriginProof(VoteTimeQueue vote) {
+		return hasLocalOriginProof(vote.getVoteId(), vote.getName(), vote.getUuid(), vote.getService(), vote.getTime(),
+				vote.isRealVote(), vote.isWasOnlineKnown(), vote.isWasOnline(), vote.isDelayValidationKnown(),
+				vote.isDelayValidated(), VoteTotalsSnapshot.parseStorage(vote.getTotals()));
+	}
+
+	/** Check plaintext and stored admission evidence under the same lock as signing. */
+	private void requireProxyOriginVoteAuthority(String server, JsonEnvelope envelope) {
+		if (!proxyOriginSigners.containsKey(server)
+				|| !(VotingPluginWire.SUB_VOTE.equals(envelope.getSubChannel())
+						|| VotingPluginWire.SUB_VOTE_ONLINE.equals(envelope.getSubChannel()))) return;
+		requireProxyPrivateVoteCacheForSigning();
+		var vote = VotingPluginWire.readVote(envelope);
+		if (!hasLocalOriginProof(vote.voteId, vote.player, vote.uuid, vote.service, vote.time, vote.realVote,
+				vote.wasOnlineKnown, vote.wasOnline, vote.delayValidationKnown, vote.delayValidated,
+				VoteTotalsSnapshot.parseStorage(vote.totals)))
+			throw new IllegalStateException("Retained vote lacks local proxy admission provenance");
+	}
+
+	private JsonEnvelope signProxyOrigin(JsonEnvelope envelope, ProxyOriginEnvelopeSignature.Domain domain, String server) {
+		synchronized (transportSecurityLock) {
+			requireProxyOriginVoteAuthority(server, envelope);
+			// Admission evidence belongs to trusted recovery, not the peer wire.
+			VoteTotalsSnapshot stored = VoteTotalsSnapshot.parseStorage(envelope.getFields().get(VotingPluginWire.K_TOTALS));
+			if (stored.isLocalProxyOrigin()) {
+				stored.setLocalProxyOrigin(false);
+				Map<String, String> fields = new HashMap<>(envelope.getFields());
+				fields.put(VotingPluginWire.K_TOTALS, stored.toStorageString());
+				envelope = new JsonEnvelope(envelope.getSubChannel(), envelope.getSchema(), fields);
+			}
+			JsonEnvelope prepared = encryptCommunicationEnvelope(envelope);
+			if (domain == ProxyOriginEnvelopeSignature.Domain.REDIS)
+				prepared = VotingPluginWire.withRedisDeliveryId(prepared);
+			ProxyOriginEnvelopeSignature signer = proxyOriginSigners.get(server);
+			return signer == null ? prepared : signer.sign(prepared, domain, activeProxyName(), server);
+		}
+	}
+
+	// Called under transportSecurityLock. Unsigned transports retain their existing naming policy.
+	private String activeProxyName() {
+		return installedProxyName == null ? getConfig().getProxyServerName() : installedProxyName;
+	}
+
+	// Never retire an admission issuer while its proof can still be needed by another target.
+	// Check queues outside the transport lock to preserve the cache -> transport lock order.
+	private synchronized void checkSignerReplacement(Map<String, ProxyOriginEnvelopeSignature> next, String name) {
+		for (String server : next.keySet()) ProxyOriginEnvelopeSignature.validateIdentities(name, server);
+		synchronized (transportSecurityLock) {
+			if (proxyOriginSigners.isEmpty()) return;
+			if (java.util.Objects.equals(activeProxyName(), name) && proxyOriginSigners.entrySet().stream()
+					.allMatch(entry -> entry.getValue().sameSigningKey(next.get(entry.getKey())))) return;
+		}
+		VoteCacheHandler cache = getVoteCacheHandler();
+		if (!liveVoteRetries.isEmpty() || !multiProxyVoteRetries.isEmpty()
+				|| reliableVoteDeliveryOutbox != null && reliableVoteDeliveryOutbox.size() > 0
+				|| cache != null && cache.hasPendingOriginVotes() || hasPendingLifecycleVotes()) {
+			throw new IllegalStateException("Drain pending votes before changing proxy signing keys or proxy identity");
+		}
+	}
+
+	private boolean hasPendingLifecycleVotes() {
+		Path directory = getDataFolderPlugin().toPath();
+		try {
+			return !new PendingIncomingVoteJournal(directory).load().isEmpty()
+					|| !PendingIncomingVoteJournal.rescue(directory).load().isEmpty();
+		} catch (IOException unreadable) {
+			throw new IllegalStateException("Cannot verify pending lifecycle votes before changing signing keys", unreadable);
+		}
+	}
+
+	private synchronized void installTransportSecurity(SharedTransportEnvelopeAuthenticator authenticator,
+			TransportEnvelopeEncryption encryption, Map<String, ProxyOriginEnvelopeSignature> originSigners) {
+		String name = originSigners.isEmpty() ? null : getConfig().getProxyServerName();
+		checkSignerReplacement(originSigners, name);
+		synchronized (transportSecurityLock) {
+			requireProxyOriginIngressPolicy(originSigners);
 			if (sharedTransportAuthenticator == null || authenticator == null
 					|| !sharedTransportAuthenticator.hasEquivalentInboundPolicy(authenticator)) {
 				sharedTransportAuthenticator = authenticator;
@@ -4334,6 +4596,8 @@ public abstract class VotingPluginProxy {
 					|| !communicationEncryption.hasEquivalentInboundPolicy(encryption)) {
 				communicationEncryption = encryption;
 			}
+			proxyOriginSigners = originSigners;
+			installedProxyName = name;
 			communicationEncryptionFailureLogged.set(false);
 		}
 	}
@@ -4693,10 +4957,14 @@ public abstract class VotingPluginProxy {
 	private boolean sendMysqlEnvelopeServer(String server, JsonEnvelope envelope) {
 		if (proxyMysqlMessenger == null) return false;
 		try {
-			proxyMysqlMessenger.sendToBackend(server, encryptCommunicationEnvelope(envelope));
+			proxyMysqlMessenger.sendToBackend(server, signProxyOrigin(envelope,
+					ProxyOriginEnvelopeSignature.Domain.MYSQL, server));
 			return true;
-		} catch (SQLException failure) {
-			debug(failure.getMessage());
+		} catch (SQLException | RuntimeException failure) {
+			// Database messages can quote the query, so report only their codes.
+			debug("MySQL message to " + server + " failed: " + (failure instanceof SQLException sql
+					? sql.getClass().getSimpleName() + ", SQL state " + sql.getSQLState() + ", code " + sql.getErrorCode()
+					: failure.getMessage()));
 			return false;
 		}
 	}
@@ -5439,6 +5707,7 @@ public abstract class VotingPluginProxy {
 		BungeeMethod configuredMethod = BungeeMethod.getByName(getConfig().getBungeeMethod());
 		if (configuredMethod == null) configuredMethod = BungeeMethod.PLUGINMESSAGING;
 		createSharedTransportAuthenticator(configuredMethod);
+		checkSignerReplacement(createProxyOriginSigners(configuredMethod), getConfig().getProxyServerName());
 		try {
 			TransportEnvelopeEncryption.load(getDataFolderPlugin().toPath().resolve("secretkey.key"),
 					TransportEnvelopeEncryption.Domain.PROXY_BACKEND, getConfig().getCommunicationEncryption());
@@ -5535,9 +5804,9 @@ public abstract class VotingPluginProxy {
 			JsonEnvelope authenticated;
 			synchronized (transportSecurityLock) {
 				channel = VotingPluginRedisChannels.backend(getConfig().getRedisPrefix(), server);
-				JsonEnvelope identified = VotingPluginWire.withRedisDeliveryId(encryptCommunicationEnvelope(envelope));
-				authenticated = sharedTransportAuthenticatorLocked().sign(identified, Domain.REDIS_PROXY_BACKEND,
-						getConfig().getProxyServerName(), channel);
+				authenticated = sharedTransportAuthenticatorLocked().sign(signProxyOrigin(envelope,
+						ProxyOriginEnvelopeSignature.Domain.REDIS, server), Domain.REDIS_PROXY_BACKEND,
+						activeProxyName(), channel);
 			}
 			long subscribers = jedis.publish(channel, JsonEnvelopeCodec.encode(authenticated));
 			redisPublisherRetryAfter = 0L;
@@ -5560,8 +5829,8 @@ public abstract class VotingPluginProxy {
 			String topic = getConfig().getMqttPrefix() + "votingplugin/servers/" + server;
 			JsonEnvelope authenticated;
 			synchronized (transportSecurityLock) {
-				authenticated = sharedTransportAuthenticatorLocked().sign(encryptCommunicationEnvelope(envelope),
-						Domain.MQTT_PROXY_BACKEND, getConfig().getProxyServerName(), topic);
+				authenticated = sharedTransportAuthenticatorLocked().sign(signProxyOrigin(envelope,
+						ProxyOriginEnvelopeSignature.Domain.MQTT, server), Domain.MQTT_PROXY_BACKEND, activeProxyName(), topic);
 			}
 			mqttHandler.publishEnvelope(topic, authenticated);
 			return true;
@@ -6453,8 +6722,10 @@ public abstract class VotingPluginProxy {
 	public synchronized void vote(String player, String service, boolean realVote, boolean timeQueue, long queueTime,
 			VoteTotalsSnapshot text, String uuid, UUID voteId, long occurredAt) {
 		VoteTimeQueue retained = findQueuedVote(voteId);
+		// Fresh platform Votifier ingress is locally admitted. A recovered queue row
+		// must instead verify its existing signed provenance before publication.
 		if (vote(player, service, realVote, timeQueue, queueTime, text, uuid, retained, voteId,
-				false, false, occurredAt) == QueuedVoteResult.RETRY) {
+				false, false, retained == null, occurredAt) == QueuedVoteResult.RETRY) {
 			throw new VoteRetryException();
 		}
 	}
@@ -6503,6 +6774,10 @@ public abstract class VotingPluginProxy {
 	public synchronized VoteTimeQueue snapshotIncomingVoteForRestart(PendingIncomingVote pending) {
 		VoteTimeQueue queued = new VoteTimeQueue(pending.getVoteId(), pending.getPlayer(), pending.getService(),
 				pending.getAcceptedAt());
+		VoteTotalsSnapshot admitted = new VoteTotalsSnapshot();
+		stampLocalOriginTotals(pending.getVoteId(), pending.getPlayer(), "", pending.getService(),
+				pending.getAcceptedAt(), true, false, false, false, false, admitted, true);
+		if (!admitted.getLocalOriginProof().isEmpty()) queued.setTotals(admitted.toStorageString());
 		queued.setCanonicalOccurrenceTime(pending.getAcceptedAt());
 		LiveVoteRetryState retry = liveVoteRetries.get(pending.getVoteId());
 		if (retry != null) {
@@ -6534,7 +6809,16 @@ public abstract class VotingPluginProxy {
 			queued.setMultiProxyForwardingHandled(retry.multiProxyForwardingHandled);
 			if (retry.delayValidationKnown) queued.setDelayValidated(retry.delayValidated);
 			if (retry.delayRejection != null) queued.markDelayRejected();
-			if (retry.totals != null) queued.setTotals(retry.totals.toString());
+			// Finalize identity and classification before attesting the snapshot,
+			// including retries that failed before a totals snapshot was assigned.
+			{
+				VoteTotalsSnapshot retained = retry.totals == null ? new VoteTotalsSnapshot()
+						: VoteTotalsSnapshot.parseStorage(retry.totals.toStorageString());
+				stampLocalOriginTotals(queued.getVoteId(), queued.getName(), queued.getUuid(), queued.getService(),
+						queued.getTime(), queued.isRealVote(), queued.isWasOnlineKnown(), queued.isWasOnline(),
+						queued.isDelayValidationKnown(), queued.isDelayValidated(), retained, retry.localProxyOrigin);
+				queued.setTotals(retained.toStorageString());
+			}
 			if (retry.canonicalOccurrenceTime != 0L) queued.setCanonicalOccurrenceTime(retry.canonicalOccurrenceTime);
 		}
 		return queued;
@@ -6565,7 +6849,7 @@ public abstract class VotingPluginProxy {
 		if (retry == null && !recovery.isDelayRejected() && !recovery.isVotePartyApplied() && !recovery.isTotalsApplied()
 				&& recovery.isRealVote() && !recovery.isWasOnlineKnown()
 				&& (recovery.getUuid() == null || recovery.getUuid().isEmpty())
-				&& !VoteOccurrenceMetadata.hasPayload(recovery.getTotals())) return true;
+				&& isAdmissionOnlyRecoveryTotals(recovery.getTotals(), recovery.getTime())) return true;
 		VoteTimeQueue state = retry == null ? recovery
 				: snapshotIncomingVoteForRestart(new PendingIncomingVote(recovery.getVoteId(), recovery.getName(),
 						recovery.getService(), recovery.getTime()));
@@ -6599,6 +6883,26 @@ public abstract class VotingPluginProxy {
 		SUCCESS, RETRY, RETRY_NONBLOCKING, TERMINAL
 	}
 
+	private static boolean isAdmissionOnlyRecoveryTotals(String stored, long acceptedAt) {
+		if (!VoteOccurrenceMetadata.hasPayload(stored)) return true;
+		// A signed admission-only snapshot is created from the captured receipt time.
+		// Another occurrence timestamp (even a syntactically valid one) is not
+		// evidence that the record is still just admission, not a later checkpoint.
+		Long occurrence = VoteOccurrenceMetadata.read(stored);
+		if (acceptedAt <= 0L || occurrence == null || occurrence.longValue() != acceptedAt) return false;
+		String totals = VoteOccurrenceMetadata.stripCanonicalSuffix(stored);
+		VoteTotalsSnapshot parsed = VoteTotalsSnapshot.parseStorage(totals);
+		if (!parsed.isLocalProxyOrigin()
+				|| !parsed.getLocalOriginProof().matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{86}")) return false;
+		VoteTotalsSnapshot admission = new VoteTotalsSnapshot();
+		admission.setLocalProxyOrigin(true);
+		admission.setLocalOriginProof(parsed.getLocalOriginProof());
+		// Match only the exact zero snapshot emitted before any effects. The storage
+		// parser is deliberately lenient, so parsed zeros alone are not sufficient.
+		// This preserves an existing owner; it does not authenticate incoming data.
+		return totals.equals(admission.toStorageString());
+	}
+
 	protected QueuedVoteResult replayQueuedVote(VoteTimeQueue vote, VoteTotalsSnapshot totals, boolean realVote) {
 		return vote(vote.getName(), vote.getService(), realVote, false, vote.getTime(), totals, vote.getUuid(), vote);
 	}
@@ -6611,19 +6915,27 @@ public abstract class VotingPluginProxy {
 	private synchronized QueuedVoteResult vote(String player, String service, boolean realVote, boolean timeQueue,
 			long queueTime, VoteTotalsSnapshot text, String uuid, VoteTimeQueue queuedVote, UUID requestedVoteId) {
 		return vote(player, service, realVote, timeQueue, queueTime, text, uuid, queuedVote, requestedVoteId, false,
-				false);
+				false, queuedVote == null);
 	}
 
 	private synchronized QueuedVoteResult vote(String player, String service, boolean realVote, boolean timeQueue,
 			long queueTime, VoteTotalsSnapshot text, String uuid, VoteTimeQueue queuedVote, UUID requestedVoteId,
 			boolean upstreamDelayValidated, boolean upstreamDelayValidationKnown) {
 		return vote(player, service, realVote, timeQueue, queueTime, text, uuid, queuedVote, requestedVoteId,
-				upstreamDelayValidated, upstreamDelayValidationKnown, 0L);
+				upstreamDelayValidated, upstreamDelayValidationKnown, false);
 	}
 
 	private synchronized QueuedVoteResult vote(String player, String service, boolean realVote, boolean timeQueue,
 			long queueTime, VoteTotalsSnapshot text, String uuid, VoteTimeQueue queuedVote, UUID requestedVoteId,
-			boolean upstreamDelayValidated, boolean upstreamDelayValidationKnown, long upstreamOccurrenceTime) {
+			boolean upstreamDelayValidated, boolean upstreamDelayValidationKnown, boolean locallyAdmitted) {
+		return vote(player, service, realVote, timeQueue, queueTime, text, uuid, queuedVote, requestedVoteId,
+				upstreamDelayValidated, upstreamDelayValidationKnown, locallyAdmitted, 0L);
+	}
+
+	private synchronized QueuedVoteResult vote(String player, String service, boolean realVote, boolean timeQueue,
+			long queueTime, VoteTotalsSnapshot text, String uuid, VoteTimeQueue queuedVote, UUID requestedVoteId,
+			boolean upstreamDelayValidated, boolean upstreamDelayValidationKnown, boolean locallyAdmitted,
+			long upstreamOccurrenceTime) {
 		try {
 			String requestPlayer = player;
 			if (!ServiceSiteValidator.isValid(service)) {
@@ -6654,6 +6966,9 @@ public abstract class VotingPluginProxy {
 				}
 			}
 			LiveVoteRetryState retryState = liveVoteRetries.get(voteId);
+			boolean localProxyOrigin = retryState != null ? retryState.localProxyOrigin
+					: queuedVote != null ? hasLocalOriginProof(queuedVote)
+					: locallyAdmitted;
 			if (retryState != null && !requestIdentity.equals(retryState.requestIdentity)) {
 				throw new IllegalArgumentException("Retry ID does not match the original vote");
 			}
@@ -6851,6 +7166,9 @@ public abstract class VotingPluginProxy {
 			// replaying broadcasts that already reached a backend.
 			if (queueForTimeChange) {
 				VoteTotalsSnapshot projectedTotals = managesTotals ? getProjectedRolloverTotals(data, player) : text;
+				if (projectedTotals == null) projectedTotals = new VoteTotalsSnapshot();
+				stampLocalOriginTotals(voteId, player, uuid, service, time, realVote, true, playerOnline,
+						authoritativeDelayValidationKnown, authoritativeDelayValidated, projectedTotals, localProxyOrigin);
 				if (canValidateStandaloneBroadcast && proxyBroadcastDecider.usesImmediateForwarding(playerOnline)) {
 					broadcastTargets.addAll(proxyBroadcastDecider.resolveTargets(false, null));
 					proxyBroadcastHandled = true;
@@ -6902,6 +7220,7 @@ public abstract class VotingPluginProxy {
                     retryState.totals = text != null ? text : VoteOccurrenceMetadata.hasPayload(queuedVote.getTotals())
                             ? VoteTotalsSnapshot.parseStorage(queuedVote.getTotals()) : null;
 				}
+				retryState.localProxyOrigin = localProxyOrigin;
 				retryState.player = requestPlayer;
 				retryState.service = service;
 				retryState.uuid = uuid;
@@ -6983,6 +7302,7 @@ public abstract class VotingPluginProxy {
 
 					text = new VoteTotalsSnapshot(allTimeTotal, monthTotal, weeklyTotal, dailyTotal, points,
 							votePartyVotes, currentVotePartyVotesRequired, dateMonthTotal);
+					text.setCommitRevision(nextTotalsRevision());
 
 					ArrayList<Column> update = new ArrayList<>();
 					update.add(new Column("AllTimeTotal", new DataValueInt(allTimeTotal)));
@@ -6996,6 +7316,8 @@ public abstract class VotingPluginProxy {
 
 					debug("Setting totals " + text.toString() + ", voteId=" + voteId + " for " + player + "/"
 							+ service);
+					stampLocalOriginTotals(voteId, player, uuid, service, time, realVote, true, playerOnline,
+					authoritativeDelayValidationKnown, authoritativeDelayValidated, text, localProxyOrigin);
 					retryState.totals = text;
 					retryState.totalsApplied = true;
 					getProxyMySQL().update(uuid, update);
@@ -7006,15 +7328,18 @@ public abstract class VotingPluginProxy {
 				if (text == null) {
 					text = new VoteTotalsSnapshot(0, 0, 0, 0, 0, votePartyVotes, currentVotePartyVotesRequired, 0);
 				}
-				retryState.totals = text;
-				retryState.totalsApplied = true;
+				if (!retryState.totalsApplied) {
+					stampLocalOriginTotals(voteId, player, uuid, service, time, realVote, true, playerOnline,
+							authoritativeDelayValidationKnown, authoritativeDelayValidated, text, localProxyOrigin);
+					retryState.totals = text;
+					retryState.totalsApplied = true;
+				}
 			} else {
 				text = retryState.totals;
+				if (text == null) text = new VoteTotalsSnapshot(0, 0, 0, 0, 0, votePartyVotes, currentVotePartyVotesRequired, 0);
+				stampLocalOriginTotals(voteId, player, uuid, service, time, realVote, true, playerOnline,
+						authoritativeDelayValidationKnown, authoritativeDelayValidated, text, localProxyOrigin);
 			}
-			if (text == null) {
-				text = new VoteTotalsSnapshot(0, 0, 0, 0, 0, votePartyVotes, currentVotePartyVotesRequired, 0);
-			}
-
 			String votePayload = canonicalOccurrenceTime == 0L ? text.toString()
 					: VoteOccurrenceMetadata.store(text.toString(), canonicalOccurrenceTime);
 

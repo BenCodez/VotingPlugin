@@ -1916,6 +1916,40 @@ public class VotingPluginProxyTest {
 	}
 
 	@Test
+	void managedTotalsRecordTheOrderVotesWereCountedNotTheirVoteTime() throws Exception {
+		VoteCacheHandler voteCache = Mockito.mock(VoteCacheHandler.class);
+		Mockito.when(voteCache.getTimeChangeQueue()).thenReturn(new java.util.concurrent.ConcurrentLinkedQueue<>());
+		Mockito.when(votingPluginProxy.getConfig().getPrimaryServer()).thenReturn(true);
+		Mockito.when(votingPluginProxy.getConfig().getBungeeManageTotals()).thenReturn(true);
+		Mockito.when(votingPluginProxy.getConfig().getOnlineMode()).thenReturn(true);
+		VotingPluginProxyTestImpl spyProxy = Mockito.spy(votingPluginProxy);
+		Mockito.doReturn(voteCache).when(spyProxy).getVoteCacheHandler();
+		Mockito.doReturn(true).when(spyProxy).checkVoteDelay(Mockito.anyString(), Mockito.anyString(),
+				Mockito.anyString(), Mockito.any(), Mockito.anyBoolean());
+		Mockito.doNothing().when(spyProxy).addVoteParty();
+		Mockito.when(proxyMySQL.containsKeyQuery(Mockito.anyString())).thenReturn(true);
+		Mockito.when(proxyMySQL.getExactQuery(Mockito.any())).thenReturn(new java.util.ArrayList<>());
+		spyProxy.setAvailableServers("Server1");
+
+		// Counting succeeds and delivery cannot be made durable, so both votes keep their totals for retry.
+		java.lang.reflect.Field retries = VotingPluginProxy.class.getDeclaredField("liveVoteRetries");
+		retries.setAccessible(true);
+		var revisions = new java.util.ArrayList<Long>();
+		for (long occurredAt : new long[] {2_000L, 1_000L}) {
+			java.util.UUID voteId = java.util.UUID.randomUUID();
+			assertThrows(VotingPluginProxy.VoteRetryException.class, () -> spyProxy.vote("Player", "Service", true, false,
+					0L, null, "00000000-0000-0000-0000-000000000001", voteId, occurredAt));
+			Object retry = ((java.util.Map<?, ?>) retries.get(spyProxy)).get(voteId);
+			java.lang.reflect.Field totals = retry.getClass().getDeclaredField("totals");
+			totals.setAccessible(true);
+			revisions.add(((com.bencodez.votingplugin.proxy.VoteTotalsSnapshot) totals.get(retry)).getCommitRevision());
+		}
+
+		assertTrue(revisions.get(0) > 0);
+		assertTrue(revisions.get(1) > revisions.get(0), "the vote counted last must carry the later revision");
+	}
+
+	@Test
 	void runtimeReplacementRejectsForwardedRetryBeforeLiveVoteStateExists() throws Exception {
 		votingPluginProxy.setProxyMySQL(null);
 		Mockito.when(votingPluginProxy.getConfig().getPrimaryServer()).thenReturn(true);

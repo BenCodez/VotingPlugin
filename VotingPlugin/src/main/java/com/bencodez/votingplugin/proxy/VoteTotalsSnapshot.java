@@ -17,6 +17,23 @@ public class VoteTotalsSnapshot {
 
 	// Current storage version
 	private static final int CURRENT_VERSION = 2;
+	private static final String LOCAL_ORIGIN = "local-proxy-origin-v1";
+	private static final String COMMIT_REVISION = "commit:";
+	/** Order in which the proxy committed these totals; zero when an older proxy did not record it. */
+	@Getter
+	@Setter
+	private long commitRevision;
+	/** Trusted cache provenance; shared ingress must clear it before admission. */
+	@Getter
+	@Setter
+	private boolean localProxyOrigin;
+	@Getter
+	@Setter
+	private String localOriginProof = "";
+	public void setLocalProxyOrigin(boolean value) {
+		localProxyOrigin = value;
+		if (!value) localOriginProof = "";
+	}
 
 	@Getter
 	@Setter
@@ -84,7 +101,7 @@ public class VoteTotalsSnapshot {
 			return out;
 		}
 
-		String[] t = SEP_PATTERN.split(raw, -1);
+		String[] t = SEP_PATTERN.split(VoteOccurrenceMetadata.stripCanonicalSuffix(raw), -1);
 		if (t.length < 5) {
 			return out;
 		}
@@ -111,6 +128,23 @@ public class VoteTotalsSnapshot {
 			break;
 		}
 
+		if ("v2".equals(t[0]) && t.length > 9 && t[t.length - 1].startsWith(COMMIT_REVISION)) {
+			String revision = t[t.length - 1].substring(COMMIT_REVISION.length());
+			try { out.commitRevision = Math.max(0L, Long.parseLong(revision)); }
+			catch (NumberFormatException malformed) { out.commitRevision = 0L; }
+			// Only the exact written form is removed, so altered text cannot restore origin below.
+			if (out.commitRevision > 0 && Long.toString(out.commitRevision).equals(revision))
+				t = java.util.Arrays.copyOf(t, t.length - 1);
+			else out.commitRevision = 0L;
+		}
+
+		// Old v2 readers ignore trailing fields. Missing/unknown/malformed markers
+		// remain unclassified; never infer authority from totals or a current config.
+		if ("v2".equals(t[0]) && t.length == 10 && t[9].length() <= 1024) {
+			out.localProxyOrigin = LOCAL_ORIGIN.equals(t[9]) || t[9].startsWith(LOCAL_ORIGIN + ":");
+			if (out.localProxyOrigin && t[9].startsWith(LOCAL_ORIGIN + ":"))
+				out.localOriginProof = t[9].substring(LOCAL_ORIGIN.length() + 1);
+		}
 		return out;
 	}
 
@@ -120,7 +154,9 @@ public class VoteTotalsSnapshot {
 
 	public String toStorageString() {
 		return "v" + CURRENT_VERSION + SEP + allTimeTotal + SEP + monthTotal + SEP + weeklyTotal + SEP + dailyTotal
-				+ SEP + points + SEP + votePartyCurrent + SEP + votePartyRequired + SEP + dateMonthTotal;
+				+ SEP + points + SEP + votePartyCurrent + SEP + votePartyRequired + SEP + dateMonthTotal
+				+ (localProxyOrigin ? SEP + LOCAL_ORIGIN + (localOriginProof.isEmpty() ? "" : ":" + localOriginProof) : "")
+				+ (commitRevision > 0 ? SEP + COMMIT_REVISION + commitRevision : "");
 	}
 
 	@Override
