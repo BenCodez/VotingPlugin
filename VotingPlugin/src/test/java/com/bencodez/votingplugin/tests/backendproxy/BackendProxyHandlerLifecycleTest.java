@@ -2011,6 +2011,28 @@ class BackendProxyHandlerLifecycleTest {
 	}
 
 	@Test
+	void socketListenerStartsRightAfterAQuickRestart(@TempDir Path dataFolder) throws Exception {
+		int port = com.bencodez.votingplugin.tests.support.RecentlyUsedPort.create();
+		com.bencodez.votingplugin.VotingPluginMain plugin = mock(com.bencodez.votingplugin.VotingPluginMain.class);
+		BungeeSettings settings = mock(BungeeSettings.class);
+		when(plugin.getBungeeSettings()).thenReturn(settings);
+		when(plugin.getName()).thenReturn("socket-restart-test");
+		when(plugin.getDataFolder()).thenReturn(dataFolder.toFile());
+		when(plugin.getLogger()).thenReturn(Logger.getLogger("socket-restart-test"));
+		when(settings.getBungeeServerHost()).thenReturn("127.0.0.1");
+		when(settings.getBungeeServerPort()).thenReturn(1);
+		when(settings.getSpigotServerHost()).thenReturn("127.0.0.1");
+		when(settings.getSpigotServerPort()).thenReturn(port);
+
+		SocketBackendProxyTransport transport = new SocketBackendProxyTransport(plugin);
+		try {
+			assertDoesNotThrow(() -> transport.start(mock(GlobalMessageHandler.class)));
+		} finally {
+			transport.close();
+		}
+	}
+
+	@Test
 	void keepsRedisSubscriberUntilReplacementIsReady() throws Exception {
 		BackendProxyHandler handler = new BackendProxyHandler(null);
 		Field method = BackendProxyHandler.class.getDeclaredField("method");

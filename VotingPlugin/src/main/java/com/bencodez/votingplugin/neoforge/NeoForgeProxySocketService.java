@@ -453,7 +453,6 @@ public final class NeoForgeProxySocketService implements AutoCloseable {
 
     private static void verifyListenerPortAvailable(String host, int port) {
         try (ServerSocket probe = new ServerSocket()) {
-            probe.setReuseAddress(false);
             probe.bind(new InetSocketAddress(host, port));
         } catch (IOException unavailable) {
             throw new IllegalStateException("Proxy listener unavailable at " + host + ":" + port,
