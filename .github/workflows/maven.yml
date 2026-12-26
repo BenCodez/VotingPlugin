@@ -109,31 +109,12 @@ jobs:
         env:
           MINECRAFT_EULA_ACCEPTED: 'true'
           RECOVERY_RUNNER: ${{ runner.environment }}
-          CORE_REV: 96bde482e291705b2098f7cb5899fa0967264368
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/recovery"
           cd "$RUNNER_TEMP/recovery"
-          if unzip -Z1 "$RUNNER_TEMP/vp/VotingPlugin.jar" | grep -Fx 'com/bencodez/votingplugin/advancedcore/SqlStartupRecovery.class'; then
-            cp "$RUNNER_TEMP/vp/VotingPlugin.jar" .
-          else
-            echo "::warning::Regular JAR lacks SQL startup recovery. Testing a disposable build with AdvancedCore #406. Publish the updated snapshot before release."
-            # Validate AdvancedCore #406 before its snapshot is published. Never replace the build artifact.
-            mkdir core
-            curl -fsSL --retry 3 "https://codeload.github.com/BenCodez/AdvancedCore/tar.gz/$CORE_REV" | tar -xz -C core --strip-components=1
-            cp -r "$GITHUB_WORKSPACE/VotingPlugin" .
-            cat > pom.xml <<'POM'
-          <project xmlns="http://maven.apache.org/POM/4.0.0">
-            <modelVersion>4.0.0</modelVersion>
-            <groupId>test</groupId><artifactId>paired-startup</artifactId><version>1</version>
-            <packaging>pom</packaging>
-            <modules><module>core/AdvancedCore</module><module>VotingPlugin</module></modules>
-          </project>
-          POM
-            JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH" mvn -B -DskipTests package
-            cp VotingPlugin/target/VotingPlugin.jar .
-            unzip -Z1 VotingPlugin.jar | grep -Fx 'com/bencodez/votingplugin/advancedcore/SqlStartupRecovery.class'
-          fi
+          cp "$RUNNER_TEMP/vp/VotingPlugin.jar" .
+          unzip -Z1 VotingPlugin.jar | grep -Fx 'com/bencodez/votingplugin/advancedcore/SqlStartupRecovery.class'
           sha256sum VotingPlugin.jar
           "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" sql-recovery
 

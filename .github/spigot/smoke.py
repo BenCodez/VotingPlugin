@@ -34,6 +34,7 @@ ERROR = re.compile(r"(?:ERROR|SEVERE)\]:?\s*\[VotingPlugin\]|Detected yml error|
                    r"Error occurred while (?:enabling|disabling) VotingPlugin", re.I)
 
 
+SQL_PAUSE = "Startup paused, retrying"
 HTTP_RECOVERY = "Retaining HTTP transport until persisted deliveries are acknowledged"
 
 
@@ -45,6 +46,7 @@ class Console:
         self.stream = stream
         self.partial = ""
         self.recovery_seen = False
+        self.sql_pause_seen = False
 
     def simulate_outage(self):
         # Graceful shutdown advertises BackendStopped and prevents a new
@@ -66,6 +68,8 @@ class Console:
             return ""
         line = re.sub(r"\x1b\[[0-9;]*m|§.", "", self.partial).strip()
         self.partial = ""
+        if re.search(SQL_PAUSE, line, re.I):
+            self.sql_pause_seen = True
         # A recovered vote can precede the server's ready line.
         if re.search(RECOVERY_WIRE, line, re.I):
             self.recovery_seen = True
@@ -205,7 +209,8 @@ def startup_recovery(kind, version):
     try:
         mysql("stop")
         with server(folder, cmd) as backend:
-            backend.expect("Startup paused, retrying", timeout=90)
+            if not backend.sql_pause_seen:
+                backend.expect(SQL_PAUSE, timeout=90)
             backend.expect("waiting for its user database", "vote total " + PLAYER)
             mysql("start")
             wait_for_sockets({3306}, listening=True)
