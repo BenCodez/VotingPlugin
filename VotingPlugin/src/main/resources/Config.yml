@@ -122,6 +122,19 @@ Database:
   Username: ''
   Password: ''
 
+  # Retry temporary user database failures during MYSQL startup only.
+  # Existing files without this section keep fail-fast startup. SQLite is unaffected.
+  # Commands and vote listeners wait for storage. Direct votes sent during
+  # startup are not buffered here. Use a sender that can retain/retry votes.
+  # Players who join while waiting may need to reconnect for login rewards.
+  AutoReconnect:
+    Enabled: true
+    # Positive seconds between retries. The last delay repeats.
+    RetryDelays: [5, 10, 30, 60, 300]
+    # Retries after the initial attempt. -1 means unlimited, 0 disables retries.
+    MaxRetries: -1
+    LogRecovery: true
+
   # Max number of connections in the pool
   MaxConnections: 1
 

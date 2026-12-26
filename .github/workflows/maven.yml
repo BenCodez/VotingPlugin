@@ -104,6 +104,20 @@ jobs:
           sha256sum VotingPlugin.jar
           "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" "${{ matrix.suite }}"
 
+      - name: Test SQL startup recovery on Paper and Folia
+        if: matrix.suite == 'standalone'
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
+          RECOVERY_RUNNER: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/recovery"
+          cd "$RUNNER_TEMP/recovery"
+          cp "$RUNNER_TEMP/vp/VotingPlugin.jar" .
+          unzip -Z1 VotingPlugin.jar | grep -Fx 'com/bencodez/votingplugin/advancedcore/SqlStartupRecovery.class'
+          sha256sum VotingPlugin.jar
+          "$RUNNER_TEMP/venv/bin/python" -u "$GITHUB_WORKSPACE/.github/spigot/smoke.py" sql-recovery
+
       # Keep the ordinary artifact and socket checks independent of the optional transports.
       - name: Test signed NeoForge transports with a disposable build
         if: matrix.suite == 'neoforge' && (github.event.pull_request.number == 1803 || hashFiles('VotingPlugin/src/main/java/com/bencodez/votingplugin/neoforge/NeoForgeProxyBrokerService.java') != '')

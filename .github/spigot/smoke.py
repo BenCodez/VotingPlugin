@@ -35,6 +35,7 @@ ERROR = re.compile(r"(?:ERROR|SEVERE)\]:?\s*\[VotingPlugin\]|Detected yml error|
                    r"Error occurred while (?:enabling|disabling) VotingPlugin", re.I)
 
 
+SQL_PAUSE = "Startup paused, retrying"
 HTTP_RECOVERY = "Retaining HTTP transport until persisted deliveries are acknowledged"
 
 
@@ -46,6 +47,7 @@ class Console:
         self.stream = stream
         self.partial = ""
         self.recovery_seen = False
+        self.sql_pause_seen = False
 
     def simulate_outage(self, journal=None):
         # Graceful shutdown advertises BackendStopped and prevents a new
@@ -85,6 +87,8 @@ class Console:
             return ""
         line = re.sub(r"\x1b\[[0-9;]*m|§.", "", self.partial).strip()
         self.partial = ""
+        if re.search(SQL_PAUSE, line, re.I):
+            self.sql_pause_seen = True
         # A recovered vote can precede the server's ready line.
         if re.search(RECOVERY_WIRE, line, re.I):
             self.recovery_seen = True
@@ -204,6 +208,39 @@ def legacy_config(data):
         previous[key] = current[key]
     previous["Format"]["Commands"]["Vote"].update(current["Format"]["Commands"]["Vote"])
     write(path, previous)
+
+
+def startup_recovery(kind, version):
+    # Only the GitHub-hosted disposable runner owns the service used by this fixture.
+    if os.environ.get("RECOVERY_RUNNER") != "github-hosted":
+        raise RuntimeError("Startup outage check requires a disposable GitHub-hosted MySQL service")
+    folder = ROOT / (kind + "-startup")
+    data, cmd = install_backend(folder, kind, 25566, version)
+    db = database(kind + "startup")
+    # A MySQL restart clears cached authentication. Match the existing MYSQL
+    # transport outage fixture on this disposable loopback database only.
+    db.update(PublicKeyRetrieval=True, AutoReconnect=dict(Enabled=True, RetryDelays=[2], MaxRetries=90))
+    configure(data, db)
+
+    def mysql(action):
+        subprocess.run(["sudo", "systemctl", action, "mysql"], check=True, timeout=60)
+
+    try:
+        mysql("stop")
+        with server(folder, cmd) as backend:
+            if not backend.sql_pause_seen:
+                backend.expect(SQL_PAUSE, timeout=90)
+            backend.expect("waiting for its user database", "vote total " + PLAYER)
+            mysql("start")
+            wait_for_sockets({3306}, listening=True)
+            backend.expect("SQL user storage recovered after", timeout=90)
+            backend.send(f"adminvote vote {PLAYER} FirstSite")
+            verify(backend, 1)
+    finally:
+        mysql("start")
+    # The same data must be available on the first successful attempt after restart.
+    with server(folder, cmd) as backend:
+        verify(backend, 1)
 
 
 def standalone(kind, storage, version):
@@ -561,7 +598,10 @@ def network(suite, method):
 
 
 def main(suite):
-    if suite == "standalone":
+    if suite == "sql-recovery":
+        stages = {"Paper SQL recovery": lambda: startup_recovery("paper", "26.4.1"),
+                  "Folia SQL recovery": lambda: startup_recovery("folia", "1.21.11")}
+    elif suite == "standalone":
         stages = {"Paper SQLite": lambda: standalone("paper", "sqlite", "26.4.1"),
                   "Paper MySQL": lambda: standalone("paper", "mysql", "26.4.1"),
                   "Folia SQLite": lambda: standalone("folia", "sqlite", "1.21.11")}
