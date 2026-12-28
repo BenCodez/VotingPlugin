@@ -217,7 +217,6 @@
                                     <artifact>com.bencodez:advancedcore</artifact>
                                     <excludes>
                                         <exclude>org/bouncycastle/**</exclude>
-                                        <exclude>com/bencodez/simpleapi/servercomm/http/**</exclude>
                                         <exclude>redis/clients/**</exclude>
                                         <exclude>org/eclipse/paho/**</exclude>
                                         <exclude>META-INF/versions/**</exclude>
@@ -582,7 +581,7 @@
         <dependency>
             <groupId>com.bencodez</groupId>
             <artifactId>advancedcore</artifactId>
-            <version>3.8.2-SNAPSHOT</version>
+            <version>3.8.2</version>
             <scope>compile</scope>
             <!-- AdvancedCore already embeds its relocated Rhino implementation. -->
             <exclusions>
@@ -611,12 +610,6 @@
                     <artifactId>jedis</artifactId>
                 </exclusion>
             </exclusions>
-        </dependency>
-        <dependency>
-            <groupId>com.bencodez</groupId>
-            <artifactId>simpleapi</artifactId>
-            <version>1.0.2-SNAPSHOT</version>
-            <scope>compile</scope>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
