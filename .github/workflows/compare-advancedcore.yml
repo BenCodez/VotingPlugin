@@ -1,0 +1,36 @@
+name: Compare AdvancedCore 3.8.2 packaging
+on:
+  push:
+    branches: [verify/advancedcore-382-39f01c12]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 39f01c12cdbcdfbb22fb9d865aae0c8fb078a64c
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+      - name: Baseline
+        id: baseline
+        continue-on-error: true
+        run: |
+          git worktree add --detach ../baseline HEAD^
+          cd ../baseline
+          mvn -B -ntp -f VotingPlugin/pom.xml package
+          stat -c 'Baseline bytes %s' VotingPlugin/target/VotingPlugin.jar
+      - name: Candidate
+        run: |
+          mvn -B -ntp -f VotingPlugin/pom.xml package
+          stat -c 'Candidate bytes %s' VotingPlugin/target/VotingPlugin.jar
+          grep -h 'Tests run:' VotingPlugin/target/surefire-reports/*Http*Test.txt
+          jar tf VotingPlugin/target/VotingPlugin.jar | grep 'simpleapi/servercomm/http/.*class$'
+          test "${{ steps.baseline.outcome }}" = success
