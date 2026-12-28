@@ -62,6 +62,23 @@ class DateVoteMilestonesTest {
         assertFalse(config.getBoolean("EnableWeeklyAwards"));
     }
 
+    @Test void disabledProxyEventWithoutAccountingServerIsSilentButEnabledOneStillWarns() {
+        var logger = mock(java.util.logging.Logger.class); when(plugin.getLogger()).thenReturn(logger);
+        when(plugin.getBungeeSettings().isUseBungeecoord()).thenReturn(true);
+        event("example_event", ""); config.set("DateVoteMilestones.example_event.Enabled", false);
+        var manager = manager();
+        verify(logger, never()).warning(anyString());
+        assertTrue(manager.accepted(user, "a", UUID.randomUUID(), time, true, true, true, false, false));
+        assertFalse(Files.exists(root.resolve("date-vote-milestones")));
+        config.set("DateVoteMilestones.example_event.Enabled", true);
+        manager.reload();
+        verify(logger).warning(contains("example_event disabled: Proxy events require one explicit AccountingServer"));
+        config.set("DateVoteMilestones.example_event.Enabled", false);
+        config.set("DateVoteMilestones.example_event.Timezone", "Not/AZone");
+        manager.reload();
+        verify(logger, times(2)).warning(contains("example_event disabled:"));
+    }
+
     @TestFactory
     java.util.stream.Stream<DynamicTest> standaloneUnsetOwnerCountsLocallyAndRetainsDeduplication() {
         return java.util.Arrays.<String>asList(null, "", "   ").stream().map(owner ->

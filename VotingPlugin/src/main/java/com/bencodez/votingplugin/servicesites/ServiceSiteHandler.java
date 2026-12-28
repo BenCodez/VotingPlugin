@@ -152,6 +152,9 @@ public class ServiceSiteHandler {
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 			plugin.debug(e);
+		} catch (IOException e) {
+			// An unreachable list is expected offline; the saved entries stay in use.
+			plugin.debug("Could not refresh service sites, keeping the saved list: " + e);
 		} catch (Exception e) {
 			plugin.debug(e);
 		}

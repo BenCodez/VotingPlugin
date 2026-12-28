@@ -68,8 +68,11 @@ public final class DateVoteMilestones {
                 if (section == null) throw new IllegalArgumentException("Expected an event section");
                 registerRewardHandles(id, section, rewards);
                 DateVoteEvent event = parse(id, section);
-                if (plugin.getBungeeSettings().isUseBungeecoord() && event.accountingServer().isBlank())
+                if (plugin.getBungeeSettings().isUseBungeecoord() && event.accountingServer().isBlank()) {
+                    // The shipped example is disabled and has no owner; only an enabled event needs one.
+                    if (!event.enabled()) continue;
                     throw new IllegalArgumentException("Proxy events require one explicit AccountingServer and all-server identified delivery");
+                }
                 var configured = DateVoteMilestoneConfig.read(section);
                 var enabledThresholds = configured.entrySet().stream().filter(entry -> entry.getValue().enabled())
                         .map(java.util.Map.Entry::getKey).collect(java.util.stream.Collectors.toUnmodifiableSet());
