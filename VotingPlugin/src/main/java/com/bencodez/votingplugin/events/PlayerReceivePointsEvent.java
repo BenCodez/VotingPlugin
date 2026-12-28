@@ -1,5 +1,6 @@
 package com.bencodez.votingplugin.events;
 
+import org.bukkit.Bukkit;
 import org.bukkit.event.Event;
 import org.bukkit.event.HandlerList;
 
@@ -39,13 +40,14 @@ public class PlayerReceivePointsEvent extends Event {
 	private String serviceSite = "";
 
 	/**
-	 * Constructs a new PlayerReceivePointsEvent.
+	 * Constructs a new PlayerReceivePointsEvent for the calling thread. Bukkit
+	 * rejects an asynchronous event on the server thread, where rewards run.
 	 *
 	 * @param user the voting plugin user
 	 * @param points the points received
 	 */
 	public PlayerReceivePointsEvent(VotingPluginUser user, int points) {
-		this(user, points, true);
+		this(user, points, Bukkit.getServer() == null || !Bukkit.isPrimaryThread());
 	}
 
 	/**
