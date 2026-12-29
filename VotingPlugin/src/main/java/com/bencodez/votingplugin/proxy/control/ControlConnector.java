@@ -107,6 +107,8 @@ public final class ControlConnector implements AutoCloseable {
     private final Object inspectionLifecycle = new Object();
 	private final AtomicBoolean recoveryCompleted = new AtomicBoolean();
 	private Runnable deferredReplacement;
+	/** Set while a replacement starts, so no new poll can make the connector look busy to it. */
+	private boolean startingReplacement;
 	private volatile boolean closed;
 	private volatile boolean registered;
 	private volatile boolean configurationAccepted;
@@ -499,7 +501,7 @@ public final class ControlConnector implements AutoCloseable {
 		CompletableFuture<Void> done = new CompletableFuture<>();
 		synchronized (operationLifecycle) {
 			if (closed || !registered || status != Status.CONNECTED || !deploymentsAccepted || deployments == null
-					|| !inFlight.compareAndSet(false, true)) return;
+					|| startingReplacement || !inFlight.compareAndSet(false, true)) return;
 			activeOperation = done;
 		}
 		CompletableFuture<Void> work;
@@ -605,7 +607,7 @@ public final class ControlConnector implements AutoCloseable {
 		CompletableFuture<Void> operationDone;
 		synchronized (operationLifecycle) {
 			if (closed || !registered || status != Status.CONNECTED || !configurationAccepted
-					|| !inFlight.compareAndSet(false, true)) return;
+					|| startingReplacement || !inFlight.compareAndSet(false, true)) return;
 			operationDone = new CompletableFuture<>();
 			activeOperation = operationDone;
 		}
@@ -688,8 +690,8 @@ public final class ControlConnector implements AutoCloseable {
 	void cycle() {
 		synchronized (operationLifecycle) {
 			if (closed) return;
-			if (!inFlight.compareAndSet(false, true)) {
-				// A fast operation claim can overlap the one-shot heartbeat. Re-arm
+			if (startingReplacement || !inFlight.compareAndSet(false, true)) {
+				// A fast operation claim or a replacement can overlap the one-shot heartbeat. Re-arm
 				// it so presence does not stop after this collision.
 				schedule(OPERATION_POLL_MILLIS);
 				return;
@@ -768,9 +770,17 @@ public final class ControlConnector implements AutoCloseable {
 			if (!hasLifecycleBlockingTasks() && deferredReplacement != null) {
 				replacement = deferredReplacement;
 				deferredReplacement = null;
+				startingReplacement = true;
 			}
 		}
-		if (replacement != null) replacement.run();
+		if (replacement == null) return;
+		try {
+			replacement.run();
+		} finally {
+			synchronized (operationLifecycle) {
+				startingReplacement = false;
+			}
+		}
 	}
 
 	private void handlePrimaryResponse(Response response, boolean registration) {

@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -792,6 +793,34 @@ class VotingPluginProxyLifecycleTest {
 		assertThrows(java.lang.reflect.InvocationTargetException.class, () -> ReflectiveAccess.invoke(stop, proxy, new Object[]{true}));
 
 		assertSame(connector, control.get(proxy));
+	}
+
+	@Test
+	void refusedReloadKeepsAnAlreadyQueuedControlRestart() throws Exception {
+		VotingPluginProxyTestImpl proxy = new VotingPluginProxyTestImpl();
+		ControlConnector connector = mock(ControlConnector.class);
+		when(connector.reserveRuntimeReplacement()).thenReturn(false);
+		CountDownLatch restarted = new CountDownLatch(1);
+		when(connector.deferReplacementUntilSafe(any())).thenAnswer(call -> {
+			restarted.countDown();
+			return true;
+		});
+		Field control = VotingPluginProxy.class.getDeclaredField("controlConnector");
+		control.setAccessible(true);
+		ReflectiveAccess.set(control, proxy, connector);
+		Field enabled = VotingPluginProxy.class.getDeclaredField("enabled");
+		enabled.setAccessible(true);
+		ReflectiveAccess.set(enabled, proxy, true);
+		Field lock = VotingPluginProxy.class.getDeclaredField("controlLifecycleLock");
+		lock.setAccessible(true);
+
+		// Holding the lock keeps the restart queued until the reload has been refused.
+		synchronized (lock.get(proxy)) {
+			proxy.restartControlServicesAfterRecovery();
+			assertThrows(IllegalStateException.class, proxy::prepareForRuntimeReplacement);
+		}
+
+		assertTrue(restarted.await(5, TimeUnit.SECONDS), "the queued restart must still run");
 	}
 
 	@Test

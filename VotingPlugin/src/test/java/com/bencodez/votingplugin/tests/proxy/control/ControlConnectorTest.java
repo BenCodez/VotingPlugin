@@ -352,6 +352,45 @@ class ControlConnectorTest {
 		assertTrue(replacementStarted.get());
 	}
 
+	@Test void pollingCannotBlockTheReplacementItRacesWithAndResumesAfterwards() {
+		connector.close();
+		ProxyRoutingConfiguration current = new ProxyRoutingConfiguration(false, List.of());
+		connector = ControlConnectorAccess.create(settings(), scheduler, transport,
+				() -> List.of(), logs::add, UUID.randomUUID(), () -> 0L,
+				ProxyRoutingConfigurationServiceAccess.create(new NoOpPlatform()));
+		transport.acceptConfiguration = true;
+		transport.operationClaim = CompletableFuture.completedFuture(new Response(200,
+				"{\"operationId\":\"00000000-0000-0000-0000-000000000099\","
+						+ "\"attemptId\":\"00000000-0000-0000-0000-000000000199\","
+						+ "\"type\":\"APPLY\",\"expectedRevision\":\"" + current.revision() + "\","
+						+ "\"configuration\":{\"sendVotesToAllServers\":true,\"blockedServers\":[]}}"));
+		transport.resultSubmission = new CompletableFuture<>();
+		ControlConnectorAccess.cycle(connector);
+
+		AtomicBoolean started = new AtomicBoolean();
+		AtomicBoolean busy = new AtomicBoolean();
+		assertTrue(connector.deferReplacementUntilSafe(() -> {
+			started.set(true);
+			int before = transport.requests.size();
+			// The scheduler keeps polling on its own thread until the connector is reserved.
+			CompletableFuture.runAsync(() -> {
+				ControlConnectorAccess.pollOperations(connector);
+				ControlConnectorAccess.cycle(connector);
+			}).join();
+			busy.set(transport.requests.size() != before);
+		}));
+		transport.operationClaim = new CompletableFuture<>();
+		transport.resultSubmission.complete(new Response(200, "{}"));
+		assertTrue(started.get());
+		assertFalse(busy.get(), "a poll must not make the connector busy while the replacement starts");
+
+		// This replacement did not reserve the connector, so Control must stay reachable.
+		int before = transport.requests.size();
+		ControlConnectorAccess.pollOperations(connector);
+		assertEquals(before + 1, transport.requests.size());
+		assertFalse(connector.reserveRuntimeReplacement());
+	}
+
 	@Test void onlySuccessfulProxyMethodApplyRequestsRuntimeReplacement() {
 		JsonObject result = new JsonObject();
 		result.addProperty("success", true);
