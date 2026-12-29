@@ -4,8 +4,27 @@
 # https://docs.github.com/github/administering-a-repository/configuration-options-for-dependency-updates
 
 version: 2
+# Dependabot can only reach repositories outside its default list when they are declared here.
+registries:
+  bencodez:
+    type: maven-repository
+    url: https://nexus.bencodez.com/repository/maven-public/
+  neoforge:
+    type: maven-repository
+    url: https://maven.neoforged.net/releases
+  scarsz:
+    type: maven-repository
+    url: https://nexus.scarsz.me/content/groups/public/
+  tcoded:
+    type: maven-repository
+    url: https://repo.tcoded.com/releases
 updates:
   - package-ecosystem: "maven" # See documentation for possible values
     directory: "/VotingPlugin/" # Location of package manifests
+    registries:
+      - bencodez
+      - neoforge
+      - scarsz
+      - tcoded
     schedule:
       interval: "weekly"
