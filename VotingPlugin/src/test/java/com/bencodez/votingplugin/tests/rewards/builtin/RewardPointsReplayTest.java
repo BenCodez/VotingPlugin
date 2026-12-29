@@ -92,39 +92,35 @@ class RewardPointsReplayTest {
 	}
 
 	@Test
-	void sqlitePointsWaitForOrderedStorageAfterOfflineClaimRetiresCache() throws Exception {
+	void sqliteRewardAdditionCannotOvertakeLaterResetOrCallbackAddition() {
 		try (Fixture fixture = new Fixture()) {
+			// The stage claim already refreshed the snapshot. Hold the worker so a
+			// delayed read/modify/write cannot hide an ordering bug.
 			var work = new java.util.ArrayDeque<Runnable>();
-			var timer = fixture.plugin.getUserManager().getDataManager().getTimer();
+			var timer = mock(ScheduledExecutorService.class);
+			when(fixture.plugin.getUserManager().getDataManager().getTimer()).thenReturn(timer);
 			doAnswer(call -> work.add(call.getArgument(0))).when(timer).execute(any());
-			// An earlier mutation has been admitted, but there is no usable owner-thread snapshot.
-			work.add(() -> fixture.points.set(7));
 			fixture.serverThread = true;
+			fixture.points.set(7);
 			fixture.receiveHook = event -> assertTrue(fixture.serverThread);
 			var result = fixture.user.addPointsStorageAwareAsync(5).toCompletableFuture();
-			assertFalse(result.isDone());
-			assertEquals(0, fixture.points.get());
-			fixture.run(work.remove(), false);
-			assertFalse(result.isDone());
-			fixture.run(work.remove(), false);
+			fixture.user.setPoints(0, false);
+			var callback = new AtomicInteger();
+			fixture.user.addPointsStorageAware(3, callback::set);
+			while (!work.isEmpty()) fixture.run(work.remove(), false);
+			assertEquals(3, fixture.points.get());
 			assertEquals(12, result.join());
-			assertEquals(12, fixture.points.get());
-			assertTrue(work.isEmpty());
+			assertEquals(3, callback.get());
 		}
 	}
 
 	@Test
-	void cancelledSqlitePointsReadOnlyOnWorkerAndRejectedWorkerCannotCredit() {
+	void cancelledSqliteAdditionLeavesPublishedPointsUnchanged() {
 		try (Fixture fixture = new Fixture()) {
 			fixture.serverThread = true;
 			fixture.points.set(9);
 			fixture.receiveHook = event -> event.setCancelled(true);
 			assertEquals(9, fixture.user.addPointsStorageAwareAsync(5).toCompletableFuture().join());
-			fixture.receiveHook = event -> {};
-			var timer = fixture.plugin.getUserManager().getDataManager().getTimer();
-			org.mockito.Mockito.doThrow(new java.util.concurrent.RejectedExecutionException())
-					.when(timer).execute(any());
-			assertTrue(fixture.user.addPointsStorageAwareAsync(5).toCompletableFuture().isCompletedExceptionally());
 			assertEquals(9, fixture.points.get());
 		}
 	}
@@ -312,7 +308,6 @@ class RewardPointsReplayTest {
 					.when(scheduler).runTaskAsynchronously(eq(plugin), any(Runnable.class));
 			ScheduledExecutorService timer = mock(ScheduledExecutorService.class);
 			when(plugin.getTimer()).thenReturn(timer);
-			when(plugin.getUserManager().getDataManager().getTimer()).thenReturn(timer);
 			doAnswer(call -> run(call.getArgument(0), false)).when(timer).execute(any());
 
 			when(player.getUniqueId()).thenReturn(id);
@@ -356,12 +351,8 @@ class RewardPointsReplayTest {
 			doReturn(player).when(created).getPlayer();
 			doReturn(true).when(created).isOnline();
 			doReturn("Points").when(created).getPointsPath();
+			doAnswer(call -> points.get()).when(created).getPoints();
 			doAnswer(call -> {
-				if (serverThread) throw new IllegalStateException("No published point snapshot on owner");
-				return points.get();
-			}).when(created).getPoints();
-			doAnswer(call -> {
-				assertFalse(serverThread, "SQLite points must be persisted on the storage worker");
 				points.set(call.getArgument(0));
 				return null;
 			}).when(created).setPoints(anyInt(), anyBoolean());

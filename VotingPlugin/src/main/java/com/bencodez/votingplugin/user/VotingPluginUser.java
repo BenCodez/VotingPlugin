@@ -314,8 +314,9 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	}
 
 	/**
-	 * Adds points and completes with the committed total. SQLite reads and writes
-	 * run in order on the user storage worker. MySQL uses its atomic point mutator.
+	 * Adds points and completes with the committed total. Shared-MySQL work runs on
+	 * the persistence executor; ordinary storage preserves its synchronous write.
+	 * The returned stage never reports a predicted shared-MySQL value.
 	 *
 	 * @param value point delta
 	 * @return committed point total, or an exceptional stage when persistence fails
@@ -374,24 +375,10 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		if (!sharedPoints.usesMysqlPointMutations()) {
 			PlayerReceivePointsEvent event = new PlayerReceivePointsEvent(this, value);
 			Bukkit.getPluginManager().callEvent(event);
-			// Claiming a reward stage retires the published user snapshot. A read on
-			// the event owner could now fail or overtake a queued point mutation.
-			boolean cancelled = event.isCancelled();
-			int delta = event.getPoints();
-			try {
-				return CompletableFuture.supplyAsync(() -> {
-					if (plugin.getStorageType() != UserStorage.SQLITE) {
-						throw new IllegalStateException("User storage changed before SQLite point addition");
-					}
-					int current = getPoints();
-					if (cancelled) return current;
-					int total = current + delta;
-					setPoints(total, false);
-					return total;
-				}, plugin.getUserManager().getDataManager().getTimer());
-			} catch (RuntimeException rejected) {
-				return CompletableFuture.failedFuture(rejected);
-			}
+			if (event.isCancelled()) return CompletableFuture.completedFuture(getPoints());
+			int newTotal = getPoints() + event.getPoints();
+			setPoints(newTotal, false);
+			return CompletableFuture.completedFuture(newTotal);
 		}
 		if (sharedPoints.applies() && operationId != null && !operationId.isEmpty()) {
 			return addSharedPointsWithReplayLookup(sharedPoints, value, operationId);
@@ -2319,6 +2306,18 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		}
 	}
 
+	// Even an empty prepare retires the snapshot, as does the final ACK.
+	// Refresh on the worker immediately before login or generic rewards.
+	private void continueAfterOfflineReplay(Runnable continuation) {
+		try {
+			plugin.getUserManager().getDataManager().cacheUser(UUID.fromString(getUUID()));
+		} catch (RuntimeException unavailable) {
+			OfflineVoteFailure.report(plugin, getUUID(), "continuation", OfflineVoteFailure.Reason.CACHE, false);
+			return;
+		}
+		continuation.run();
+	}
+
 	/** Dependent work always returns to storage, even for a no-op replay. */
 	public void offVoteAndThen(Player player, Runnable continuation) {
 		offVoteAsync(player).whenComplete((ignored, failure) -> {
@@ -2327,7 +2326,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 				return;
 			}
 			try {
-				plugin.getUserManager().getDataManager().getTimer().execute(continuation);
+				plugin.getUserManager().getDataManager().getTimer().execute(() -> continueAfterOfflineReplay(continuation));
 			} catch (RuntimeException rejected) {
 				OfflineVoteFailure.report(plugin, getUUID(), "continuation", OfflineVoteFailure.Reason.CONTINUATION, false);
 			}
@@ -2358,7 +2357,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 								if (failure != null) {
 									warnOfflineReplay(failure);
 								} else {
-									continuation.run();
+									continueAfterOfflineReplay(continuation);
 								}
 							});
 				} catch (RuntimeException failure) {

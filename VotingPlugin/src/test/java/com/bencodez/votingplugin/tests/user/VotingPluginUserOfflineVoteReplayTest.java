@@ -618,6 +618,49 @@ class VotingPluginUserOfflineVoteReplayTest {
 	}
 
 	@Test
+	void loginRewardsSeeFreshSnapshotAfterEmptyAndAcknowledgedReplay() {
+		for (boolean empty : List.of(true, false)) {
+			var f = asyncFixture();
+			if (empty) f.queued.get().clear();
+			var player = installReplayOwner(f);
+			var storageId = UUID.fromString(f.user.getUUID());
+			var manager = f.plugin.getUserManager().getDataManager();
+			var ready = new java.util.concurrent.atomic.AtomicBoolean();
+			doAnswer(call -> {
+				ready.set(f.queued.get().isEmpty() && f.pending.get().isEmpty());
+				return null;
+			}).when(manager).cacheUser(storageId);
+			var dispatched = new java.util.concurrent.atomic.AtomicBoolean();
+			doAnswer(call -> {
+				dispatched.set(ready.get());
+				return CompletableFuture.completedFuture(null);
+			}).when(f.user).loginRewardsAsync();
+			f.user.offVoteAndThen(player, f.user::loginRewardsAsync);
+			f.anySiteRewards.complete(null);
+			assertTrue(dispatched.get(), "LoginRewards require a post-transaction snapshot");
+		}
+	}
+
+	@Test
+	void failedLoginSnapshotDoesNotReopenAcknowledgedRewards() {
+		var f = asyncFixture();
+		var player = installReplayOwner(f);
+		var storageId = UUID.fromString(f.user.getUUID());
+		var manager = f.plugin.getUserManager().getDataManager();
+		doAnswer(call -> {
+			if (f.queued.get().isEmpty()) throw new IllegalStateException("private refresh details");
+			return null;
+		}).when(manager).cacheUser(storageId);
+		f.user.offVoteAndThen(player, f.user::loginRewardsAsync);
+		f.anySiteRewards.complete(null);
+		verify(f.user, never()).loginRewardsAsync();
+		assertTrue(f.queued.get().isEmpty());
+		assertTrue(f.journal.get().contains("CLOSED"));
+		f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture().join();
+		verify(f.site).giveSiteRewardsAsync(f.user, false, false);
+	}
+
+	@Test
 	void ownerReplayContinuationWaitsForBothDurableDeliveryAndStorageWorker() {
 		AsyncReplayFixture fixture = asyncFixture();
 		org.bukkit.entity.Player player = installReplayOwner(fixture);
