@@ -1,10 +1,12 @@
 // File: com/bencodez/votingplugin/proxy/VotingPluginWire.java
 package com.bencodez.votingplugin.proxy;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -347,6 +349,13 @@ public final class VotingPluginWire {
 				.put(K_VOTE_ID, voteId == null ? "" : voteId.toString())
 				.put(K_VOTE_DELIVERY_SUBCHANNEL, safe(voteSubchannel))
 				.put(K_VOTE_DELIVERY_ACK_VERSION, VOTE_DELIVERY_ACK_VERSION).build();
+	}
+
+	/** Stable v1 delivery identity shared by the HTTP outbox and backend recovery. */
+	public static String reliableHttpDeliveryId(String phase, String server, UUID voteId, String subChannel) {
+		String key = "VotingPlugin:reliable-outbox:v1\u0000" + phase + "\u0000"
+				+ server.trim().toLowerCase(Locale.ROOT) + "\u0000" + subChannel + "\u0000" + voteId;
+		return UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)).toString();
 	}
 
 	/** Confirms durable proxy outbox completion so the backend can retire its receipt. */

@@ -8,6 +8,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -120,8 +122,38 @@ final class DurableVoteReceiptStore {
 		return expiresAt;
 	}
 
+	// A delayed restart can outlive a release tombstone. Complete records in
+	// the bounded journal still identify idempotent release messages, without
+	// extending deduplication or keeping expired IDs in the live vote cache.
+	synchronized Set<UUID> receiptReleaseEvidence() throws IOException {
+		synchronized (fileLock) {
+			Set<UUID> ids = new HashSet<>();
+			readRecords((id, expiry, release) -> ids.add(id));
+			return ids;
+		}
+	}
+
 	private void load() throws IOException {
-		if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return;
+		boolean unterminatedTail = readRecords((voteId, expiresAt, release) -> {
+			if (release && expiresAt <= System.currentTimeMillis()) removeReceipt(voteId);
+			else putReceipt(voteId, expiresAt);
+			journalRecords++;
+			if (activeReceipts > maxActiveReceipts + completionHeadroom
+					|| releaseTombstones > maxReleaseTombstones) {
+				throw new IOException("Vote receipt journal exceeds entry limit");
+			}
+		});
+		if (unterminatedTail && !compact()) throw new IOException("Unable to repair vote receipt journal");
+	}
+
+	@FunctionalInterface
+	private interface ReceiptReader {
+		void accept(UUID id, long expiry, boolean release) throws IOException;
+	}
+
+	/** Reads complete records only and reports whether the last append was interrupted. */
+	private boolean readRecords(ReceiptReader reader) throws IOException {
+		if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return false;
 		if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
 			throw new IOException("Vote receipt journal is not a regular file");
 		}
@@ -136,29 +168,18 @@ final class DurableVoteReceiptStore {
 			try {
 				String[] fields = lines[index].split("\\t", 3);
 				if (RELEASE.equals(fields[0])) {
-					if (fields.length == 2) removeReceipt(UUID.fromString(fields[1]));
-					else if (fields.length == 3) {
-						UUID voteId = UUID.fromString(fields[1]);
-						long expiresAt = Long.parseLong(fields[2]);
-						if (expiresAt > System.currentTimeMillis()) putReceipt(voteId, expiresAt);
-						else removeReceipt(voteId);
-					} else throw new IllegalArgumentException("Malformed receipt release");
+					if (fields.length < 2) throw new IllegalArgumentException("Malformed receipt release");
+					long expiresAt = fields.length == 2 ? 0L : Long.parseLong(fields[2]);
+					reader.accept(UUID.fromString(fields[1]), expiresAt, true);
 				} else {
 					if (fields.length != 2) throw new IllegalArgumentException("Malformed receipt");
-					UUID voteId = UUID.fromString(fields[0]);
-					long expiresAt = Long.parseLong(fields[1]);
-					putReceipt(voteId, expiresAt);
+					reader.accept(UUID.fromString(fields[0]), Long.parseLong(fields[1]), false);
 				}
 			} catch (RuntimeException malformed) {
 				throw new IOException("Malformed vote receipt journal", malformed);
 			}
-			journalRecords++;
-			if (activeReceipts > maxActiveReceipts + completionHeadroom
-					|| releaseTombstones > maxReleaseTombstones) {
-				throw new IOException("Vote receipt journal exceeds entry limit");
-			}
 		}
-		if (unterminatedTail && !compact()) throw new IOException("Unable to repair vote receipt journal");
+		return unterminatedTail;
 	}
 
 	private boolean prepareAppend(String record) {

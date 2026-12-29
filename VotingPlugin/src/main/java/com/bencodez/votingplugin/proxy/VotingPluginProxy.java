@@ -1172,7 +1172,7 @@ public abstract class VotingPluginProxy {
         }
 		if (method == BungeeMethod.HTTP) {
 			return sendStableHttpEnvelope(server,
-					reliableHttpDeliveryId(phase, server, voteId, subChannel), envelope);
+					VotingPluginWire.reliableHttpDeliveryId(phase, server, voteId, subChannel), envelope);
 		}
 		if (method == BungeeMethod.PLUGINMESSAGING) {
 			ReliableVoteDeliveryOutbox outbox = reliableVoteDeliveryOutbox;
@@ -1194,12 +1194,6 @@ public abstract class VotingPluginProxy {
 
 	private String pluginMessageAttemptKey(String phase, UUID voteId, String subChannel) {
 		return phase + '\0' + subChannel + '\0' + voteId;
-	}
-
-	private String reliableHttpDeliveryId(String phase, String server, UUID voteId, String subChannel) {
-		String key = "VotingPlugin:reliable-outbox:v1\u0000" + phase + "\u0000"
-				+ server.trim().toLowerCase(Locale.ROOT) + "\u0000" + subChannel + "\u0000" + voteId;
-		return UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)).toString();
 	}
 
 	private String legacyDeliveryKey(String server, UUID voteId, String subChannel) {

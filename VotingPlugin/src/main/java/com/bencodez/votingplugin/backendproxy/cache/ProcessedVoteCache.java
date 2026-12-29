@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -159,6 +160,11 @@ public class ProcessedVoteCache {
 	/** Returns whether an acknowledgement-safe receipt is already durable. */
 	public boolean hasDurableReceipt(UUID voteId) {
 		return durableReceipts != null && durableReceipts.contains(voteId);
+	}
+
+	/** Journal identities for HTTP release recovery only. Expired votes remain eligible for admission. */
+	public Set<UUID> receiptReleaseEvidence() throws IOException {
+		return durableReceipts == null ? Set.of() : durableReceipts.receiptReleaseEvidence();
 	}
 
 	/** Durably retires a completed receipt after the proxy confirms outbox removal. */
