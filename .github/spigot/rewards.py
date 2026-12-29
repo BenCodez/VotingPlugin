@@ -21,6 +21,7 @@ from smoke import configure, server
 
 VERSION = "1.21.8"
 HERE = Path(__file__).parent
+THROWING = "com.bencodez.votingplugin.tests.live.CiThrow"
 # Long enough to stop the server first, also on a slow runner.
 DELAY = 60
 POINTS = dict(online=10, queued=10, throws=10, delayed=10)
@@ -70,11 +71,12 @@ def install_command(folder, command):
     libraries = [str(path) for path in (folder / "libraries").rglob("*.jar")]
     build = folder / "ci-throw"
     subprocess.run([Path(JAVA21).with_name("javac"), "-proc:none", "-cp", os.pathsep.join(libraries), "-d", build,
-                    HERE / "CiThrow.java"], check=True)
+                    HERE.parents[1] / "VotingPlugin/src/test/java" / (THROWING.replace(".", "/") + ".java")], check=True)
     with zipfile.ZipFile(folder / "plugins/CiThrow.jar", "w") as plugin:
-        plugin.write(build / "CiThrow.class", "CiThrow.class")
+        name = THROWING.replace(".", "/") + ".class"
+        plugin.write(build / name, name)
         plugin.writestr("plugin.yml", json.dumps({
-            "name": "CiThrow", "main": "CiThrow", "version": "1", "api-version": "1.21",
+            "name": "CiThrow", "main": THROWING, "version": "1", "api-version": "1.21",
             "folia-supported": True, "commands": {"cithrow": {}}}))
 
 
@@ -150,6 +152,7 @@ def run(kind, storage):
             due = time.monotonic() + DELAY
     if time.monotonic() >= due:
         raise RuntimeError("The server stopped too late to test a pending reward")
+    online.expect("online", "throws")  # Still pending, not given early.
 
     if lobby:
         with boot(lobby) as console, joined(lobby, console, online):
@@ -164,6 +167,9 @@ def run(kind, storage):
             with joined(survival, console, player):
                 player.expect(*rewards)
                 points(console, player, amount)
+    # Nothing was given again while the players left and the server stopped.
+    online.expect("online", "throws", "delayed")
+    queued.expect("queued")
 
 
 def main():
