@@ -742,11 +742,93 @@ class VotingPluginUserOfflineVoteReplayTest {
 				org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
 	}
 
+	private static String diagnostic(AsyncReplayFixture f, String reason) {
+		var warnings = org.mockito.Mockito.mockingDetails(f.plugin.getLogger()).getInvocations().stream()
+				.filter(call -> call.getMethod().getName().equals("warning"))
+				.map(call -> call.<String>getArgument(0)).filter(text -> text.contains(reason)).toList();
+		assertEquals(1, warnings.size(), "Expected one rate-limited diagnostic for " + reason);
+		String warning = warnings.getFirst();
+		assertFalse(warning.contains(f.user.getUUID()));
+		assertFalse(warning.contains("sensitive"));
+		assertFalse(warning.contains("password"));
+		assertFalse(warning.contains("Player"));
+		return warning;
+	}
+
+	private static void correlated(AsyncReplayFixture f, String journal, String reason) {
+		String warning = diagnostic(f, reason);
+		String ref = warning.split("ref=")[1].split(" ")[0];
+		assertTrue(ref.matches("[a-f0-9-]{36}/[a-zA-Z0-9#]+"));
+		assertTrue(journal.contains(ref));
+		assertTrue(journal.contains(reason));
+		assertFalse(journal.contains("sensitive"));
+		assertFalse(journal.contains("password"));
+	}
+
+	@Test
+	void repeatedMissingSiteReportsOneActionableReasonAcrossRetries() {
+		var f = asyncFixture();
+		when(f.plugin.getVoteSiteManager().resolveVoteSite("Site1", true)).thenReturn(null);
+		f.anySiteRewards.complete(null);
+		for (int i = 0; i < 18; i++) {
+			assertThrows(CompletionException.class, () -> f.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
+					.toCompletableFuture().join());
+		}
+		correlated(f, f.journal.get(), "Site missing or disabled");
+		assertEquals(12, f.journal.get().split("MissingSiteException", -1).length - 1);
+		assertEquals(List.of("Site1"), f.pending.get());
+	}
+
+	@Test
+	void failedCheckpointWriteRecordsCauseWithoutRepeatingCompletedEffect(
+			@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+		var f = asyncFixture();
+		UUID id = UUID.fromString(f.user.getUUID());
+		try (var backend = new SqliteUserBackend(dir, "Users", "Users", offlineSchema(), SqlBackendLogger.NO_OP)) {
+			var row = backend.user(id);
+			row.write(UserStorage.SQLITE, "OfflineVotes", new DataValueString("Site1"));
+			var manager = f.plugin.getUserManager().getDataManager();
+			var rollback = new java.util.concurrent.atomic.AtomicBoolean();
+			doAnswer(call -> {
+				SqlUserStorage.TransactionWork<?> work = call.getArgument(3);
+				return row.transaction(UserStorage.SQLITE, scope -> {
+					Object result = work.run(scope);
+					if (rollback.getAndSet(false)) throw new java.sql.SQLException("password=sensitive");
+					return result;
+				});
+			}).when(manager).withAtomicUserTransaction(org.mockito.ArgumentMatchers.any(), eq(UserStorage.SQLITE),
+					org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.any());
+			var replay = f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+			rollback.set(true);
+			f.anySiteRewards.complete(null);
+			assertThrows(CompletionException.class, replay::join);
+			correlated(f, storedJournal(row), "Completion checkpoint failed");
+			assertThrows(CompletionException.class, () -> f.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
+					.toCompletableFuture().join());
+			verify(f.site, never()).giveEverySiteRewardsAsync(f.user, false, false);
+		}
+	}
+
+	@Test
+	void admissionRejectionWarnsOnceAndLeavesQueueUntouched() {
+		var f = asyncFixture();
+		doReturn(UUID.randomUUID().toString()).when(f.user).getUUID();
+		var worker = f.plugin.getUserManager().getDataManager().getTimer();
+		doThrow(new java.util.concurrent.RejectedExecutionException("password=sensitive")).when(worker)
+				.execute(org.mockito.ArgumentMatchers.any());
+		for (int i = 0; i < 2; i++) {
+			assertThrows(IllegalStateException.class, () -> f.user.offVoteWithCapturedTopVoterIgnore(false));
+		}
+		diagnostic(f, "Offline replay admission failed");
+		assertTrue(f.pending.get().isEmpty());
+		assertEquals(List.of("Site1"), f.queued.get());
+	}
+
 	@Test
 	void failedSitePersistsRedactedCauseChainAndNeverRepeatsCompletedAnySite() {
 		var f = asyncFixture();
 		when(f.site.giveSiteRewardsAsync(f.user, false, false)).thenReturn(CompletableFuture.failedFuture(
-				new IllegalArgumentException("secret payload", new java.io.IOException("password"))));
+				new IllegalArgumentException("secret /pay Player sensitive", new java.io.IOException("password"))));
 		var replay = f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
 		f.anySiteRewards.complete(null);
 		assertThrows(CompletionException.class, replay::join);
@@ -754,6 +836,8 @@ class VotingPluginUserOfflineVoteReplayTest {
 		assertTrue(f.journal.get().contains("/site#1"));
 		assertTrue(f.journal.get().contains("IllegalArgumentException"));
 		assertTrue(f.journal.get().contains("IOException"));
+		correlated(f, f.journal.get(), "Reward execution failed during I/O");
+		assertFalse(replay.handle((ignored, failure) -> failure.toString()).join().contains("sensitive"));
 		assertFalse(f.journal.get().contains("secret"));
 		assertFalse(f.journal.get().contains("password"));
 		assertThrows(CompletionException.class, () -> f.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
@@ -770,9 +854,13 @@ class VotingPluginUserOfflineVoteReplayTest {
 		replay.cancel(false);
 		assertTrue(f.user.isOfflineVoteRewardReplayActive());
 		var worker = f.plugin.getUserManager().getDataManager().getTimer();
-		doThrow(new java.util.concurrent.RejectedExecutionException()).when(worker)
+		doThrow(new java.util.concurrent.RejectedExecutionException("password=sensitive")).when(worker)
 				.execute(org.mockito.ArgumentMatchers.any());
 		f.anySiteRewards.complete(null);
+		String warning = diagnostic(f, "Checkpoint scheduling rejected");
+		assertTrue(warning.contains(com.google.gson.JsonParser.parseString(f.journal.get())
+				.getAsJsonObject().get("batch").getAsString() + "/AnySite"));
+		assertTrue(f.journal.get().contains("Completion unconfirmed"));
 		assertFalse(f.user.isOfflineVoteRewardReplayActive());
 		assertThrows(CompletionException.class, () -> f.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
 				.toCompletableFuture().join());
@@ -803,6 +891,33 @@ class VotingPluginUserOfflineVoteReplayTest {
 	}
 
 	@Test
+	void claimsRefreshOwnerPlaceholderSnapshotBeforeDispatchAndRetryOnlyFailedRefresh() {
+		var f = asyncFixture();
+		var manager = f.plugin.getUserManager().getDataManager();
+		var refreshes = new java.util.concurrent.atomic.AtomicInteger();
+		UUID storageId = UUID.fromString(f.user.getUUID());
+		doAnswer(call -> {
+			assertTrue(f.journal.get().contains("STARTED"));
+			if (refreshes.incrementAndGet() == 3) throw new IllegalStateException("sensitive storage failure");
+			return null;
+		}).when(manager).cacheUser(storageId);
+		var replay = f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		assertEquals(1, refreshes.get(), "AnySite must have a published snapshot");
+		f.anySiteRewards.complete(null);
+		assertThrows(CompletionException.class, replay::join);
+		assertTrue(f.journal.get().contains("READY"));
+		correlated(f, f.journal.get(), "Snapshot refresh failed before dispatch");
+		assertEquals(3, com.google.gson.JsonParser.parseString(f.journal.get()).getAsJsonObject().get("attempts").getAsInt());
+		verify(f.site, never()).giveSiteRewardsAsync(f.user, false, false);
+		f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture().join();
+		assertEquals(4, refreshes.get());
+		assertEquals(4, com.google.gson.JsonParser.parseString(f.journal.get()).getAsJsonObject().get("attempts").getAsInt());
+		verify(f.site).giveEverySiteRewardsAsync(f.user, false, false);
+		verify(f.site).giveSiteRewardsAsync(f.user, false, false);
+		assertTrue(f.queued.get().isEmpty());
+	}
+
+	@Test
 	void removedSiteBetweenPhasesCannotConsumeVotesOrRepeatEverySite() {
 		var f = asyncFixture();
 		when(f.plugin.getVoteSiteManager().resolveVoteSite("Site1", true)).thenReturn(f.site, null, f.site);
@@ -826,6 +941,9 @@ class VotingPluginUserOfflineVoteReplayTest {
 				org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.any());
 		assertThrows(CompletionException.class, () -> f.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
 				.toCompletableFuture().join());
+		assertThrows(CompletionException.class, () -> f.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
+				.toCompletableFuture().join());
+		diagnostic(f, "Cannot load or prepare offline batch");
 		assertEquals(List.of("Site1"), f.queued.get());
 		assertFalse(f.user.isOfflineVoteRewardReplayActive());
 		verify(f.plugin.getRewardHandler(), never()).giveRewardAsync(org.mockito.ArgumentMatchers.any(),
@@ -911,6 +1029,7 @@ class VotingPluginUserOfflineVoteReplayTest {
 			first.user.addOfflineVote("Later");
 			first.anySiteRewards.complete(null);
 			assertThrows(CompletionException.class, replay::join);
+			correlated(first, storedJournal(row), "Queue acknowledgment failed");
 			verify(first.site).giveSiteRewardsAsync(first.user, false, false);
 		}
 		try (var backend = new SqliteUserBackend(dir, "Users", "Users", schema, SqlBackendLogger.NO_OP)) {
@@ -923,6 +1042,42 @@ class VotingPluginUserOfflineVoteReplayTest {
 					org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
 			assertEquals("Later", row.readRow(UserStorage.SQLITE).stream()
 					.filter(c -> c.getName().equalsIgnoreCase("OfflineVotes")).findFirst().orElseThrow().getValue().getString());
+		}
+	}
+
+	private static String storedJournal(SqlUserStorage row) {
+		return row.readRow(UserStorage.SQLITE).stream()
+				.filter(c -> c.getName().equalsIgnoreCase("OfflineVoteJournal"))
+				.findFirst().orElseThrow().getValue().getString();
+	}
+
+	@Test
+	void lostResponseAfterCommittedAckNeverReplays(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+		var first = asyncFixture();
+		UUID id = UUID.fromString(first.user.getUUID());
+		try (var backend = new SqliteUserBackend(dir, "Users", "Users", offlineSchema(), SqlBackendLogger.NO_OP)) {
+			var row = backend.user(id);
+			row.write(UserStorage.SQLITE, "OfflineVotes", new DataValueString("Site1"));
+			var manager = first.plugin.getUserManager().getDataManager();
+			doAnswer(call -> {
+				SqlUserStorage.TransactionWork<?> work = call.getArgument(3);
+				Object result = row.transaction(UserStorage.SQLITE, work);
+				if (storedJournal(row).contains("CLOSED")) throw new IllegalStateException("sensitive response lost");
+				return result;
+			}).when(manager).withAtomicUserTransaction(org.mockito.ArgumentMatchers.any(), eq(UserStorage.SQLITE),
+					org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.any());
+			var replay = first.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+			first.anySiteRewards.complete(null);
+			assertThrows(CompletionException.class, replay::join);
+			String warning = diagnostic(first, "Queue acknowledgment failed");
+			assertTrue(warning.contains("/ack"));
+			assertTrue(storedJournal(row).contains("completed"));
+			var next = asyncFixture();
+			bind(next, row, false);
+			next.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture().join();
+			verify(next.plugin.getRewardHandler(), never()).giveRewardAsync(org.mockito.ArgumentMatchers.any(),
+					org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+			verify(first.site).giveSiteRewardsAsync(first.user, false, false);
 		}
 	}
 

@@ -17,6 +17,7 @@ import com.bencodez.simpleapi.sql.data.DataValue;
 import com.bencodez.simpleapi.sql.data.DataValueString;
 import com.bencodez.votingplugin.VotingPluginMain;
 import com.bencodez.votingplugin.user.OfflineVoteJournal.Phase;
+import com.bencodez.votingplugin.user.OfflineVoteFailure.Reason;
 
 /** Worker-only transitions. Never invoke a reward inside a storage transaction. */
 final class OfflineVoteBatch {
@@ -143,7 +144,8 @@ final class OfflineVoteBatch {
 			}
 			if (!row.prefix() || journal.phase != Phase.READY || !row.marker.endsWith(SEP)) {
 				if (!OfflineVoteJournal.read(row.raw).matches(row.marker)) {
-					save(scope, row.pending(), journal, new HashMap<>());
+					var migrated = save(scope, row.pending(), journal, new HashMap<>());
+					return new Step(migrated.pending, migrated.raw, -1);
 				}
 				return new Step(row.pending(), row.raw, -1);
 			}
@@ -161,13 +163,18 @@ final class OfflineVoteBatch {
 	}
 
 	void replay(Runnable beforeEffects, CompletableFuture<Void> owner) {
-		Step step = prepare();
+		Step step;
+		try {
+			step = prepare();
+		} catch (RuntimeException failure) {
+			throw OfflineVoteFailure.report(plugin, id.toString(), "prepare", Reason.PREPARE, true);
+		}
 		if (step == null) {
 			owner.complete(null);
 			return;
 		}
 		beforeEffects.run();
-		if (step.cursor < 0) throw new IllegalStateException("Earlier offline-vote rewards require reconciliation");
+		if (step.cursor < 0) throw report(step, Reason.BLOCKED, false);
 		dispatch(step, owner);
 	}
 
@@ -201,7 +208,7 @@ final class OfflineVoteBatch {
 				});
 				owner.complete(null);
 			} catch (RuntimeException | Error failure) {
-				fail(step, failure, false, owner);
+				fail(step, failure, Reason.ACK, owner);
 			}
 			return;
 		}
@@ -209,7 +216,7 @@ final class OfflineVoteBatch {
 		try {
 			effect = reward(step);
 		} catch (RuntimeException | Error failure) {
-			fail(step, failure, false, owner);
+			fail(step, failure, failure instanceof MissingSiteException ? Reason.SITE : Reason.PREFLIGHT, owner);
 			return;
 		}
 		Step started;
@@ -220,7 +227,16 @@ final class OfflineVoteBatch {
 				return save(scope, step.pending, journal, new HashMap<>());
 			});
 		} catch (RuntimeException | Error failure) {
-			fail(step, failure, false, owner);
+			fail(step, failure, Reason.CLAIM, owner);
+			return;
+		}
+		// AdvancedCore retires the shared snapshot on transaction commit. Even
+		// command-only rewards evaluate total placeholders on the player owner.
+		// Republish the exact storage UUID on this worker before any dispatch.
+		try {
+			plugin.getUserManager().getDataManager().cacheUser(id);
+		} catch (RuntimeException | Error failure) {
+			fail(started, failure, Reason.CACHE, owner);
 			return;
 		}
 		try {
@@ -229,44 +245,61 @@ final class OfflineVoteBatch {
 					plugin.getUserManager().getDataManager().getTimer()
 							.execute(() -> checkpoint(started, error, owner));
 				} catch (RuntimeException | Error rejected) {
-					owner.completeExceptionally(rejected);
+					// This callback can be on an entity thread. The persisted STARTED
+					// reference links to this warning even when the worker is gone.
+					owner.completeExceptionally(report(started, Reason.SCHEDULE, true));
 				}
 			});
 		} catch (RuntimeException | Error failure) {
-			fail(started, failure, true, owner);
+			fail(started, failure, OfflineVoteFailure.rewardReason(failure), owner);
 		}
 	}
 
 	private void checkpoint(Step started, Throwable error, CompletableFuture<Void> owner) {
 		if (error != null) {
-			fail(started, error, true, owner);
+			fail(started, error, OfflineVoteFailure.rewardReason(error), owner);
 			return;
 		}
+		Step next;
 		try {
-			Step next = transaction(scope -> {
+			next = transaction(scope -> {
 				var journal = require(scope, started).journal();
 				journal.advance();
 				return save(scope, started.pending, journal, new HashMap<>());
 			});
-			dispatch(next, owner);
 		} catch (RuntimeException | Error failure) {
-			owner.completeExceptionally(failure);
+			fail(started, failure, Reason.CHECKPOINT, owner);
+			return;
 		}
+		dispatch(next, owner);
 	}
 
-	private void fail(Step step, Throwable failure, boolean started, CompletableFuture<Void> owner) {
+	private OfflineVoteFailure report(Step step, Reason reason, boolean detailMissing) {
+		return OfflineVoteFailure.report(plugin, id.toString(), OfflineVoteJournal.read(step.raw).reference(),
+				reason, detailMissing);
+	}
+
+	private void fail(Step step, Throwable failure, Reason reason, CompletableFuture<Void> owner) {
+		boolean recorded = false;
 		try {
 			transaction(scope -> {
+				// A failed SQL response may follow a successful commit. Never roll back
+				// a later checkpoint or recreate a closed batch to record diagnostics.
 				var journal = require(scope, step).journal();
-				if (started) journal.phase = Phase.UNKNOWN;
-				journal.record(started ? "unknown" : step.cursor > 2 * step.pending.size()
-						? "ack-pending" : "not-started", failure);
+				if (journal.phase == Phase.STARTED) {
+					// CACHE is the only post-claim failure known to precede effect.get().
+					journal.phase = reason == Reason.CACHE ? Phase.READY : Phase.UNKNOWN;
+				}
+				String outcome = journal.phase == Phase.UNKNOWN ? "unknown"
+						: journal.ackOnly() ? "ack-pending" : "not-started";
+				journal.record(outcome, failure, reason);
 				return save(scope, step.pending, journal, new HashMap<>());
 			});
+			recorded = true;
 		} catch (RuntimeException | Error unavailable) {
-			if (failure != unavailable) failure.addSuppressed(unavailable);
+			// Keep the last committed evidence and use its reference in the console.
 		}
-		owner.completeExceptionally(failure);
+		owner.completeExceptionally(report(step, reason, !recorded));
 	}
 
 	private static void close(TransactionScope scope, Row row, OfflineVoteJournal journal,

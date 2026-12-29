@@ -37,6 +37,7 @@ def reward(name, *commands, **options):
 SITES = {
     "OnlineSite": reward("online"),
     "QueuedSite": reward("queued"),
+    "CommandSite": dict(Commands=["say CI-command-before-%player%", "say CI-command-after-%player%"]),
     "ThrowSite": reward("throws", "cithrow live"),
     "DelayedSite": reward("delayed", Delayed=dict(Enabled=True, Seconds=DELAY)),
 }
@@ -130,18 +131,20 @@ def run(kind, storage):
                     "minecraft-protocol@1.68.0"], cwd=clients, check=True)
     shutil.copy(HERE / "player.cjs", clients)
     online, queued = Player("OnlineVoter"), Player("QueuedVoter")
+    # Command-only rewards also resolve vote totals on the player owner after a claim.
+    commands = [Player(f"CommandTest{i}") for i in range(3)] if (kind, storage) == ("paper", "sqlite") else []
 
     @contextmanager
     def boot(backend):
         folder, command, _ = backend
         with server(folder, command) as console:
-            for player in (online, queued):
+            for player in (online, queued, *commands):
                 player.logs.append(folder / "console.log")
             yield console
         # The next boot renames the log, so keep this one under its own name.
         saved = folder / f"boot-{len(online.logs)}.log"
         shutil.copy(folder / "console.log", saved)
-        for player in (online, queued):
+        for player in (online, queued, *commands):
             player.logs[-1] = saved
 
     @contextmanager
@@ -164,6 +167,13 @@ def run(kind, storage):
             queued.expect("queued")
             points(console, queued, 10)
             console.expect("No pending offline reward batch .*Queued votes=0", "av OfflineVoteRecovery QueuedVoter status")
+        for player in commands:
+            console.send(f"adminvote vote {player.name} CommandSite")
+            console.expect(f"CI-total {player.name} 1$", f"vote total {player.name}")
+            with joined(survival, console, player):
+                player.expect("command")
+                console.expect("No pending offline reward batch .*Queued votes=0",
+                               f"av OfflineVoteRecovery {player.name} status")
         with joined(survival, console, online):
             console.send("adminvote vote OnlineVoter OnlineSite")
             online.expect("online")
@@ -197,6 +207,8 @@ def run(kind, storage):
     # Nothing was given again while the players left and the server stopped.
     online.expect("online", "throws", "delayed")
     queued.expect("queued")
+    for player in commands:
+        player.expect("command")
 
 
 def main():

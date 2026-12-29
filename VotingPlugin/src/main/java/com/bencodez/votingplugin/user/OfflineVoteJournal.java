@@ -5,7 +5,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
-import java.util.List;
 import java.util.UUID;
 
 import com.google.gson.Gson;
@@ -70,7 +69,7 @@ final class OfflineVoteJournal {
 	void start() {
 		phase = Phase.STARTED;
 		attempts++;
-		update("dispatched-or-unknown");
+		update("Completion unconfirmed");
 	}
 
 	void advance() {
@@ -85,9 +84,16 @@ final class OfflineVoteJournal {
 	}
 
 	void record(String result, Throwable failure) {
-		if ("not-started".equals(result) || "ack-pending".equals(result)) attempts++;
+		record(result, failure, null);
+	}
+
+	void record(String result, Throwable failure, OfflineVoteFailure.Reason reason) {
+		// Snapshot refresh follows start(), which already counted the claim.
+		if (("not-started".equals(result) && reason != OfflineVoteFailure.Reason.CACHE)
+				|| "ack-pending".equals(result)) attempts++;
 		update(result);
-		StringBuilder entry = new StringBuilder(updated + " " + batch + "/" + stage() + " " + result);
+		StringBuilder entry = new StringBuilder(updated + " " + reference() + " " + result);
+		if (reason != null) entry.append(" ").append(reason.text);
 		// Messages, arguments and stack data can contain commands and credentials.
 		for (int depth = 0; failure != null && depth < 6; depth++, failure = failure.getCause()) {
 			String type = failure.getClass().getSimpleName();
@@ -95,6 +101,10 @@ final class OfflineVoteJournal {
 		}
 		if (history.size() == 12) history.remove(0);
 		history.add(entry.toString());
+	}
+
+	String reference() {
+		return batch + "/" + stage();
 	}
 
 	boolean ackOnly() {
@@ -112,7 +122,7 @@ final class OfflineVoteJournal {
 	}
 
 	String describe() {
-		return batch == null ? "" : " batch=" + batch + " stage=" + stage() + " completed=" + cursor
+		return batch == null ? "" : " ref=" + reference() + " stage=" + stage() + " completed=" + cursor
 				+ "/" + (2 * count + 1) + " phase=" + phase + " attempts=" + attempts
 				+ " first=" + created + " last=" + updated + " outcome=" + outcome + " history=" + history;
 	}

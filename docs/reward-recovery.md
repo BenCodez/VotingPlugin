@@ -108,9 +108,21 @@ stage have no independent transactional receipts. Check external records for
 those effects. Storage or scheduler failure can prevent recording a cause,
 leaving the last committed fence as the evidence. Each player retains the
 latest batch and up to 12 failure or resolution events with epoch milliseconds,
-stage, outcome and up to six exception types. Messages and command contents
-are excluded. Repeated local replay warnings are limited to one per player
-per five minutes with up to 1,024 remembered players.
+stage, outcome, a fixed diagnostic reason and up to six exception types.
+
+Match `ref=<batch UUID>/<stage>` in status to the same reference in the server
+console. This identifies the reward occurrence without printing the player or
+the command. Diagnostic reasons distinguish missing sites, failed claims,
+cancellation, rejected tasks, timeouts, I/O, SQL, checkpoint and acknowledgment
+failures. They exclude throwable messages, command arguments and stack data.
+Repeated warnings for the same player, reference and reason are limited to one
+per five minutes with at most 1,024 entries per server.
+
+If storage fails before preparation, there may be no batch ID yet. If a worker
+rejects the checkpoint, look up the persisted STARTED reference in the console.
+The callback cannot safely write SQL on an entity thread. If the final commit
+succeeded but its response was lost, status may already show CLOSED. Check the
+remaining queue and never recreate or reissue the completed batch.
 
 Legacy queue entries contain site names, not unique vote occurrence IDs. If new
 votes from the same sites resemble an old prefix, do not guess which votes to

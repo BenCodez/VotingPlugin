@@ -314,9 +314,8 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	}
 
 	/**
-	 * Adds points and completes with the committed total. Shared-MySQL work runs on
-	 * the persistence executor; ordinary storage preserves its synchronous write.
-	 * The returned stage never reports a predicted shared-MySQL value.
+	 * Adds points and completes with the committed total. SQLite reads and writes
+	 * run in order on the user storage worker. MySQL uses its atomic point mutator.
 	 *
 	 * @param value point delta
 	 * @return committed point total, or an exceptional stage when persistence fails
@@ -375,10 +374,24 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		if (!sharedPoints.usesMysqlPointMutations()) {
 			PlayerReceivePointsEvent event = new PlayerReceivePointsEvent(this, value);
 			Bukkit.getPluginManager().callEvent(event);
-			if (event.isCancelled()) return CompletableFuture.completedFuture(getPoints());
-			int newTotal = getPoints() + event.getPoints();
-			setPoints(newTotal, false);
-			return CompletableFuture.completedFuture(newTotal);
+			// Claiming a reward stage retires the published user snapshot. A read on
+			// the event owner could now fail or overtake a queued point mutation.
+			boolean cancelled = event.isCancelled();
+			int delta = event.getPoints();
+			try {
+				return CompletableFuture.supplyAsync(() -> {
+					if (plugin.getStorageType() != UserStorage.SQLITE) {
+						throw new IllegalStateException("User storage changed before SQLite point addition");
+					}
+					int current = getPoints();
+					if (cancelled) return current;
+					int total = current + delta;
+					setPoints(total, false);
+					return total;
+				}, plugin.getUserManager().getDataManager().getTimer());
+			} catch (RuntimeException rejected) {
+				return CompletableFuture.failedFuture(rejected);
+			}
 		}
 		if (sharedPoints.applies() && operationId != null && !operationId.isEmpty()) {
 			return addSharedPointsWithReplayLookup(sharedPoints, value, operationId);
@@ -2297,19 +2310,13 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		return confirmed;
 	}
 
-	private static final Map<String, Long> REPLAY_WARNINGS = new LinkedHashMap<>();
-
 	private void warnOfflineReplay(Throwable failure) {
-		String id = getUUID();
-		long now = System.nanoTime();
-		synchronized (REPLAY_WARNINGS) {
-			Long last = REPLAY_WARNINGS.get(id);
-			if (last != null && now - last < Duration.ofMinutes(5).toNanos()) return;
-			if (REPLAY_WARNINGS.size() >= 1024) REPLAY_WARNINGS.remove(REPLAY_WARNINGS.keySet().iterator().next());
-			REPLAY_WARNINGS.put(id, now);
+		while (failure instanceof java.util.concurrent.CompletionException && failure.getCause() != null) {
+			failure = failure.getCause();
 		}
-		plugin.getLogger().warning("Offline rewards pending (" + failure.getClass().getSimpleName()
-				+ "). Inspect /av OfflineVoteRecovery " + id + " status");
+		if (!(failure instanceof OfflineVoteFailure)) {
+			OfflineVoteFailure.report(plugin, getUUID(), "admission", OfflineVoteFailure.Reason.ADMISSION, false);
+		}
 	}
 
 	/** Dependent work always returns to storage, even for a no-op replay. */
@@ -2322,7 +2329,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 			try {
 				plugin.getUserManager().getDataManager().getTimer().execute(continuation);
 			} catch (RuntimeException rejected) {
-				plugin.getLogger().warning("Offline replay continuation rejected for " + getUUID() + ": " + rejected);
+				OfflineVoteFailure.report(plugin, getUUID(), "continuation", OfflineVoteFailure.Reason.CONTINUATION, false);
 			}
 		});
 	}
@@ -2342,21 +2349,25 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * replay completion. The continuation runs on the storage worker.
 	 */
 	public void offVoteWithCapturedTopVoterIgnoreAndThen(boolean currentTopVoterIgnore, Runnable continuation) {
-		plugin.getUserManager().getDataManager().getTimer().execute(() -> {
-			try {
-				cache();
-				offVoteWithCapturedTopVoterIgnoreAsync(currentTopVoterIgnore)
-						.whenComplete((ignored, failure) -> {
-							if (failure != null) {
-								warnOfflineReplay(failure);
-							} else {
-								continuation.run();
-							}
-						});
-			} catch (RuntimeException failure) {
-				warnOfflineReplay(failure);
-			}
-		});
+		try {
+			plugin.getUserManager().getDataManager().getTimer().execute(() -> {
+				try {
+					cache();
+					offVoteWithCapturedTopVoterIgnoreAsync(currentTopVoterIgnore)
+							.whenComplete((ignored, failure) -> {
+								if (failure != null) {
+									warnOfflineReplay(failure);
+								} else {
+									continuation.run();
+								}
+							});
+				} catch (RuntimeException failure) {
+					warnOfflineReplay(failure);
+				}
+			});
+		} catch (java.util.concurrent.RejectedExecutionException rejected) {
+			throw OfflineVoteFailure.report(plugin, getUUID(), "admission", OfflineVoteFailure.Reason.ADMISSION, false);
+		}
 	}
 
 	/**
