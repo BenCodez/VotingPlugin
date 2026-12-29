@@ -198,6 +198,18 @@ final class OfflineVoteBatch {
 		private static final long serialVersionUID = 1L;
 	}
 
+	static void refreshSnapshot(VotingPluginMain plugin, UUID id) {
+		var manager = plugin.getUserManager().getDataManager();
+		manager.cacheUser(id);
+		// A backend replacement can retire the generation during cacheUser
+		// without throwing. Never start effects on an unpublished snapshot.
+		var caches = manager.getUserDataCache();
+		var cache = caches.get(id);
+		if (cache == null || !cache.hasPublishedStorageSnapshot() || caches.get(id) != cache) {
+			throw new IllegalStateException("Offline reward snapshot unavailable");
+		}
+	}
+
 	private void dispatch(Step step, CompletableFuture<Void> owner) {
 		if (step.cursor > 2 * step.pending.size()) {
 			try {
@@ -234,7 +246,7 @@ final class OfflineVoteBatch {
 		// command-only rewards evaluate total placeholders on the player owner.
 		// Republish the exact storage UUID on this worker before any dispatch.
 		try {
-			plugin.getUserManager().getDataManager().cacheUser(id);
+			refreshSnapshot(plugin, id);
 		} catch (RuntimeException | Error failure) {
 			fail(started, failure, Reason.CACHE, owner);
 			return;

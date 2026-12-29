@@ -2310,7 +2310,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	// Refresh on the worker immediately before login or generic rewards.
 	private void continueAfterOfflineReplay(Runnable continuation) {
 		try {
-			plugin.getUserManager().getDataManager().cacheUser(UUID.fromString(getUUID()));
+			OfflineVoteBatch.refreshSnapshot(plugin, UUID.fromString(getUUID()));
 		} catch (RuntimeException unavailable) {
 			OfflineVoteFailure.report(plugin, getUUID(), "continuation", OfflineVoteFailure.Reason.CACHE, false);
 			return;

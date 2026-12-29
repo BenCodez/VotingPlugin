@@ -73,8 +73,7 @@ class VotingPluginUserOfflineVoteReplayTest {
 	@Test
 	void anySiteOptionsDoNotShareCountBetweenPlayersOrLaterImmediateInvocations() {
 		AsyncReplayFixture first = asyncFixture();
-		AsyncReplayFixture second = asyncFixture();
-		doReturn("00000000-0000-0000-0000-000000000002").when(second.user).getUUID();
+		AsyncReplayFixture second = asyncFixture(UUID.randomUUID());
 		first.queued.set(new ArrayList<>(List.of("Site1", "Site1")));
 		first.user.offVoteWithCapturedTopVoterIgnoreAsync(false);
 		org.mockito.ArgumentCaptor<RewardOptions> firstOptions = org.mockito.ArgumentCaptor.forClass(RewardOptions.class);
@@ -337,12 +336,16 @@ class VotingPluginUserOfflineVoteReplayTest {
 
 	/** Mock persistence boundaries but exercise the real async user method. */
 	private static AsyncReplayFixture asyncFixture() {
+		return asyncFixture(new UUID(0, 1));
+	}
+
+	private static AsyncReplayFixture asyncFixture(UUID cacheId) {
 		VotingPluginMain plugin = mock(VotingPluginMain.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
 		when(plugin.getOptions().isProcessRewards()).thenReturn(true);
 		AdvancedCoreUser base = mock(AdvancedCoreUser.class);
 		UserData data = mock(UserData.class);
 		when(base.getUserData()).thenReturn(data);
-		when(base.getUUID()).thenReturn("00000000-0000-0000-0000-000000000001");
+		when(base.getUUID()).thenReturn(cacheId.toString());
 		when(base.getPlayerName()).thenReturn("Player");
 		VotingPluginUser user = spy(new VotingPluginUser(plugin, base));
 		// The spy must own the mocked UserData; the base-user mock alone does not
@@ -370,6 +373,10 @@ class VotingPluginUserOfflineVoteReplayTest {
 		AtomicReference<String> journal = new AtomicReference<>("");
 		when(plugin.getStorageType()).thenReturn(UserStorage.SQLITE);
 		var manager = plugin.getUserManager().getDataManager();
+		var cache = mock(com.bencodez.advancedcore.api.user.usercache.UserDataCache.class);
+		when(cache.hasPublishedStorageSnapshot()).thenReturn(true);
+		when(manager.getUserDataCache()).thenReturn(new java.util.concurrent.ConcurrentHashMap<>(
+				Map.of(cacheId, cache)));
 		doAnswer(call -> {
 			SqlUserStorage.TransactionWork<?> work = call.getArgument(3);
 			var scope = mock(SqlUserStorage.TransactionScope.class);
@@ -854,8 +861,7 @@ class VotingPluginUserOfflineVoteReplayTest {
 
 	@Test
 	void admissionRejectionWarnsOnceAndLeavesQueueUntouched() {
-		var f = asyncFixture();
-		doReturn(UUID.randomUUID().toString()).when(f.user).getUUID();
+		var f = asyncFixture(UUID.randomUUID());
 		var worker = f.plugin.getUserManager().getDataManager().getTimer();
 		doThrow(new java.util.concurrent.RejectedExecutionException("password=sensitive")).when(worker)
 				.execute(org.mockito.ArgumentMatchers.any());
@@ -934,6 +940,30 @@ class VotingPluginUserOfflineVoteReplayTest {
 	}
 
 	@Test
+	void retiredSnapshotAfterRefreshNeverDispatchesOrConsumesAnAttemptTwice() {
+		var f = asyncFixture();
+		var caches = f.plugin.getUserManager().getDataManager().getUserDataCache();
+		var id = UUID.fromString(f.user.getUUID());
+		var cache = caches.remove(id);
+		var first = f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		assertTrue(first.isCompletedExceptionally());
+		assertTrue(f.journal.get().contains("READY"));
+		caches.put(id, cache);
+		when(cache.hasPublishedStorageSnapshot()).thenReturn(false, true);
+		var second = f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		assertTrue(second.isCompletedExceptionally());
+		assertTrue(f.journal.get().contains("READY"));
+		assertEquals(2, com.google.gson.JsonParser.parseString(f.journal.get()).getAsJsonObject().get("attempts").getAsInt());
+		verify(f.plugin.getRewardHandler(), never()).giveRewardAsync(org.mockito.ArgumentMatchers.any(),
+				org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+		var resumed = f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		f.anySiteRewards.complete(null);
+		resumed.join();
+		verify(f.site).giveSiteRewardsAsync(f.user, false, false);
+		assertTrue(f.queued.get().isEmpty());
+	}
+
+	@Test
 	void claimsRefreshOwnerPlaceholderSnapshotBeforeDispatchAndRetryOnlyFailedRefresh() {
 		var f = asyncFixture();
 		var manager = f.plugin.getUserManager().getDataManager();
@@ -996,11 +1026,10 @@ class VotingPluginUserOfflineVoteReplayTest {
 	@Test
 	void sqliteSecondBackendCannotDispatchAfterLosingClaim(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
 		var first = asyncFixture();
-		var second = asyncFixture();
+		var second = asyncFixture(UUID.randomUUID());
 		var schema = offlineSchema();
 		UUID id = UUID.fromString(first.user.getUUID());
 		// Separate local admission keys simulate independent JVM fences against one physical row.
-		doReturn(UUID.randomUUID().toString()).when(second.user).getUUID();
 		try (var one = new SqliteUserBackend(dir, "Users", "Users", schema, SqlBackendLogger.NO_OP);
 				var two = new SqliteUserBackend(dir, "Users", "Users", schema, SqlBackendLogger.NO_OP)) {
 			var row = one.user(id);

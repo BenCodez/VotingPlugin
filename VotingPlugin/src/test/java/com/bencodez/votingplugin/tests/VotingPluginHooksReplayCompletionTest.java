@@ -86,6 +86,11 @@ class VotingPluginHooksReplayCompletionTest {
 			doNothing().when(user).checkOfflineRewards();
 			doReturn(plugin).when(hooks).getMainClass();
 			when(plugin.getVotingPluginUserManager().getVotingPluginUser(player)).thenReturn(user);
+			var cache = mock(com.bencodez.advancedcore.api.user.usercache.UserDataCache.class);
+			when(cache.hasPublishedStorageSnapshot()).thenReturn(true);
+			var storageId = UUID.fromString(user.getUUID());
+			when(plugin.getUserManager().getDataManager().getUserDataCache()).thenReturn(
+					new java.util.concurrent.ConcurrentHashMap<>(java.util.Map.of(storageId, cache)));
 			java.util.concurrent.ScheduledExecutorService storageTimer =
 					plugin.getUserManager().getDataManager().getTimer();
 			doAnswer(call -> {
