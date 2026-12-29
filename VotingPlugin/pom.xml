@@ -631,7 +631,7 @@
         <dependency>
             <groupId>com.discordsrv</groupId>
             <artifactId>discordsrv</artifactId>
-            <version>1.30.5</version>
+            <version>1.30.6</version>
             <scope>provided</scope>
         </dependency>
         <dependency>
