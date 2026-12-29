@@ -319,6 +319,52 @@ class VotingPluginUserOfflineVoteReplayTest {
 	}
 
 	@Test
+	void appendDuringOwnerHandoffRestoresSnapshotAndRetainsTail() {
+		var f = asyncFixture();
+		var manager = f.plugin.getUserManager().getDataManager();
+		var id = UUID.fromString(f.user.getUUID());
+		var caches = manager.getUserDataCache();
+		var cache = caches.get(id);
+		var replay = f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		doAnswer(call -> {
+			caches.put(id, cache);
+			return null;
+		}).when(manager).cacheUser(id);
+		// Model the shared runtime retiring its generation at each queue commit.
+		caches.clear();
+		f.user.addOfflineVote("Later");
+		boolean afterAppend = caches.get(id) == cache;
+		caches.clear();
+		f.user.setOfflineVotes(new ArrayList<>(List.of("Site1", "Later", "Last")));
+		boolean afterReplace = caches.get(id) == cache;
+		f.anySiteRewards.complete(null);
+		assertTrue(afterAppend && afterReplace);
+		replay.join();
+		verify(f.site).giveSiteRewardsAsync(f.user, false, false);
+		assertEquals(List.of("Later", "Last"), f.queued.get());
+	}
+
+	@Test
+	void failedRefreshAfterAppendCannotReportWriteFailureOrRetryDispatchedRewards() {
+		var f = asyncFixture();
+		var manager = f.plugin.getUserManager().getDataManager();
+		var id = UUID.fromString(f.user.getUUID());
+		var replay = f.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		doThrow(new IllegalStateException("private snapshot failure")).when(manager).cacheUser(id);
+		f.user.addOfflineVote("Later");
+		f.anySiteRewards.completeExceptionally(new IllegalStateException("snapshot retired during handoff"));
+		assertThrows(CompletionException.class, replay::join);
+		assertTrue(f.journal.get().contains("UNKNOWN"));
+		assertThrows(CompletionException.class, () -> f.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
+				.toCompletableFuture().join());
+		assertEquals(List.of("Site1", "Later"), f.queued.get());
+		assertEquals(List.of("Site1"), f.pending.get());
+		verify(f.plugin.getRewardHandler()).giveRewardAsync(org.mockito.ArgumentMatchers.any(),
+				org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+		diagnostic(f, "Queue saved");
+	}
+
+	@Test
 	void pendingBatchStillAllowsNewVotesToBeAppended() {
 		AsyncReplayFixture fixture = asyncFixture();
 		fixture.pending.set(new ArrayList<>(List.of("Site1")));

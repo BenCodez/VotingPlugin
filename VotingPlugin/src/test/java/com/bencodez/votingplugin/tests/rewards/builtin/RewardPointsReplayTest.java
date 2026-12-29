@@ -99,15 +99,27 @@ class RewardPointsReplayTest {
 			var work = new java.util.ArrayDeque<Runnable>();
 			var timer = mock(ScheduledExecutorService.class);
 			when(fixture.plugin.getUserManager().getDataManager().getTimer()).thenReturn(timer);
+			when(fixture.plugin.getTimer()).thenReturn(timer);
+			// Model AdvancedCore publishing a cache change before deferring its flush.
+			var persisted = new AtomicInteger(7);
+			doAnswer(call -> {
+				int points = call.getArgument(0);
+				fixture.points.set(points);
+				timer.execute(() -> persisted.set(points));
+				return null;
+			}).when(fixture.user).setPoints(anyInt(), anyBoolean());
 			doAnswer(call -> work.add(call.getArgument(0))).when(timer).execute(any());
 			fixture.serverThread = true;
 			fixture.points.set(7);
 			fixture.receiveHook = event -> assertTrue(fixture.serverThread);
 			var result = fixture.user.addPointsStorageAwareAsync(5).toCompletableFuture();
+			assertFalse(work.isEmpty());
 			fixture.user.setPoints(0, false);
 			var callback = new AtomicInteger();
 			fixture.user.addPointsStorageAware(3, callback::set);
+			assertEquals(7, persisted.get());
 			while (!work.isEmpty()) fixture.run(work.remove(), false);
+			assertEquals(3, persisted.get());
 			assertEquals(3, fixture.points.get());
 			assertEquals(12, result.join());
 			assertEquals(3, callback.get());

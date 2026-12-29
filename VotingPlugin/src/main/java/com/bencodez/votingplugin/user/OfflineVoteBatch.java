@@ -102,6 +102,7 @@ final class OfflineVoteBatch {
 			scope.writeValues(Map.of(QUEUE, new DataValueString(queue.isEmpty() ? site : queue + SEP + site)));
 			return null;
 		});
+		refreshAfterQueueCommit();
 	}
 
 	void replace(List<String> votes) {
@@ -115,6 +116,18 @@ final class OfflineVoteBatch {
 			scope.writeValues(Map.of(QUEUE, new DataValueString(String.join(SEP, votes))));
 			return null;
 		});
+		refreshAfterQueueCommit();
+	}
+
+	// A later vote may commit while a dispatched reward awaits its entity
+	// scheduler. Restore its retired snapshot without retrying a committed
+	// queue write. An effect already in flight still owns its outcome.
+	private void refreshAfterQueueCommit() {
+		try {
+			if (user.isOfflineVoteRewardReplayActive()) refreshSnapshot(plugin, id);
+		} catch (RuntimeException unavailable) {
+			OfflineVoteFailure.report(plugin, id.toString(), "queue", Reason.QUEUE_REFRESH, false);
+		}
 	}
 
 	private record Step(List<String> pending, String raw, int cursor) { }

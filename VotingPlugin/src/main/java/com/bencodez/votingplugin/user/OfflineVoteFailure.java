@@ -15,6 +15,7 @@ final class OfflineVoteFailure extends IllegalStateException {
 		PREPARE("Cannot load or prepare offline batch. Check user storage"),
 		PREFLIGHT("Reward preparation failed before dispatch. Check configuration"),
 		SITE("Site missing or disabled. Restore the queued site"),
+		QUEUE_REFRESH("Queue saved but snapshot refresh failed. Check pending rewards"),
 		CACHE("Snapshot refresh failed before dispatch. Check user storage"),
 		CLAIM("Stage claim failed. Check for a concurrent change or storage failure"),
 		REWARD("Reward execution failed. Verify external effects"),
