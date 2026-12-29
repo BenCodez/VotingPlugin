@@ -1983,21 +1983,21 @@ public class CommandLoader {
 		// asynchronous reward effects may have been partially delivered.
 		OfflineVoteRewardRecoveryService offlineRecovery = new OfflineVoteRewardRecoveryService(plugin);
 		plugin.getAdminVoteCommand().add(new CommandHandler(plugin,
-				new String[] { "OfflineVoteRecovery", "(uuid)", "(list)" },
+				new String[] { "OfflineVoteRecovery", "(list)" },
 				"VotingPlugin.Commands.AdminVote.OfflineVoteRecovery|" + adminPerm,
-				"Console only: /av OfflineVoteRecovery <uuid> status, then delivered|retry|already-cleared <token>",
+				"Console only: /av OfflineVoteRecovery list | <uuid|name> status, then delivered|retry|partial|unknown|already-cleared [token]",
 				true, true) {
 			@Override
 			public void execute(CommandSender sender, String[] args) {
-				String action = args.length >= 3 ? args[2] : "";
-				boolean preview = "status".equalsIgnoreCase(action);
-				if (args.length < 3 || (preview && args.length != 3)
-						|| (!preview && args.length != 4)) {
+				boolean list = args.length == 2 && "list".equalsIgnoreCase(args[1]);
+				String action = list ? "list" : args.length >= 3 ? args[2] : "";
+				if (!list && (args.length < 3 || args.length > 4 || "list".equalsIgnoreCase(action)
+						|| ("status".equalsIgnoreCase(action) && args.length != 3))) {
 					runForCommandSender(sender, () -> sender.sendMessage(MessageAPI.colorize(
-							"&cUsage: /av OfflineVoteRecovery <uuid> status | delivered|retry|already-cleared <token>")));
+							"&cUsage: /av OfflineVoteRecovery list | <uuid|name> status | delivered|retry|partial|unknown|already-cleared [token]")));
 					return;
 				}
-				String token = preview ? "" : args[3];
+				String token = args.length == 4 ? args[3] : "";
 				offlineRecovery.handle(sender.getName(), args[1], action, token,
 						message -> runForCommandSender(sender,
 								() -> sender.sendMessage(MessageAPI.colorize("&e" + message))));

@@ -1,6 +1,8 @@
 package com.bencodez.votingplugin.user;
 
 import java.util.ArrayList;
+import java.util.Locale;
+import java.util.Set;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -8,6 +10,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.function.Consumer;
 
 import com.bencodez.votingplugin.VotingPluginMain;
+import com.bencodez.votingplugin.user.OfflineVoteBatch.Row;
 import com.bencodez.votingplugin.core.maintenance.MaintenanceConfirmation;
 
 /**
@@ -42,106 +45,125 @@ public final class OfflineVoteRewardRecoveryService {
 	 */
 	public void handle(String actor, String rawUuid, String action, String token,
 			boolean allBackendsQuiesced, Consumer<String> completion) {
-		UUID uuid;
-		try {
-			uuid = UUID.fromString(rawUuid);
-		} catch (RuntimeException invalid) {
-			completion.accept("Invalid UUID; supply the exact stored player UUID");
-			return;
-		}
-		if (!"status".equalsIgnoreCase(action) && !"retry".equalsIgnoreCase(action)
-				&& !"delivered".equalsIgnoreCase(action) && !"already-cleared".equalsIgnoreCase(action)) {
-			completion.accept("Actions: status, delivered, retry, already-cleared");
-			return;
-		}
-
 		try {
 			plugin.getUserManager().getDataManager().getTimer().execute(() -> {
+				String response;
 				try {
-					VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, false);
-					if (user == null) {
-						completion.accept("No stored VotingPlugin user found for " + uuid);
-						return;
-					}
-					user.cache();
-					if (user.isOfflineVoteRewardReplayActive()) {
-						completion.accept("Offline reward delivery is active; recovery is blocked until it finishes");
-						return;
-					}
-					if ("status".equalsIgnoreCase(action)) {
-						completion.accept(preview(uuid, user));
-						return;
-					}
-					if (plugin.getUserManager().getDataManager().hasSharedSqlBackend()
-							&& !allBackendsQuiesced) {
-						Preview candidate = previews.get(uuid);
-						if (candidate == null || !candidate.token().equals(token)
-								|| candidate.expiresAt() <= System.currentTimeMillis()) {
-							completion.accept("Invalid or expired recovery token; request status again");
-							return;
-						}
-						String command = "/av OfflineVoteRecovery " + uuid + " " + action.toLowerCase(java.util.Locale.ROOT) + " " + token;
-						var confirmation = confirmations.request(actor, command);
-						if (confirmation != MaintenanceConfirmation.Result.CONFIRMED) {
-							completion.accept(confirmation == MaintenanceConfirmation.Result.FULL
-									? "Confirmation capacity reached; try again in 30 seconds. No changes made."
-									: MaintenanceConfirmation.prompt(command));
-							return;
-						}
-					}
-					completion.accept(resolve(actor, uuid, user, action, token));
+					response = inspect(actor, rawUuid, action.toLowerCase(Locale.ROOT), token, allBackendsQuiesced);
 				} catch (RuntimeException | Error failure) {
-					plugin.getLogger().warning("Unable to inspect/reconcile offline vote rewards for " + uuid
-							+ ": " + failure.getMessage());
-					plugin.debug(failure);
-					completion.accept("Offline reward recovery failed; check console and preview again");
+					plugin.getLogger().warning("Offline vote recovery failed (" + failure.getClass().getSimpleName() + ")");
+					response = "Recovery failed. Check storage, prefix and completed stages, then request status again.";
 				}
+				completion.accept(response);
 			});
 		} catch (RuntimeException failure) {
-			plugin.debug(failure);
-			completion.accept("The user-storage executor is unavailable; no recovery changes made");
+			completion.accept("The user-storage executor is unavailable. No recovery changes made.");
 		}
 	}
 
-	private String preview(UUID uuid, VotingPluginUser user) {
-		ArrayList<String> pending = user.getPendingOfflineVoteRewardBatch();
-		ArrayList<String> queue = user.getOfflineVotes();
-		if (pending.isEmpty()) {
-			previews.remove(uuid);
-			return "No pending offline reward batch for " + uuid + "; queued votes=" + queue.size();
+	private String inspect(String actor, String target, String action, String token, boolean quiesced) {
+		if ("list".equals(action)) return list();
+		if (!Set.of("status", "delivered", "retry", "already-cleared", "partial", "unknown").contains(action)) {
+			return "Actions: status, delivered, retry, partial, unknown, already-cleared";
 		}
-		boolean prefixMatches = hasPrefix(queue, pending);
-		String token = UUID.randomUUID().toString();
-		previews.put(uuid, new Preview(token, List.copyOf(pending), List.copyOf(queue),
-				System.currentTimeMillis() + PREVIEW_TTL_MILLIS));
-		String sample = String.join(", ", pending.subList(0, Math.min(pending.size(), 8)));
-		return "Offline reward recovery for " + uuid + ": pending=" + pending.size() + " [" + sample
-				+ "], queued=" + queue.size() + ", prefixMatches=" + prefixMatches
-				+ ". AFTER verifying external effects: /av OfflineVoteRecovery " + uuid
-				+ " delivered " + token + " (effects given; remove pending prefix), or retry " + token
-				+ " (no effects given; retain votes). If the prefix was already removed, use already-cleared "
-				+ token + ". This token expires in 5 minutes and is single-use.";
-	}
+		UUID uuid = lookup(target);
+		if (uuid == null) return "Invalid UUID or missing/ambiguous stored name. Supply the exact stored UUID.";
+		var user = plugin.getVotingPluginUserManager().getVotingPluginUser(uuid, false);
+		if (user == null) return "No stored VotingPlugin user found for " + uuid;
+		if (user.isOfflineVoteRewardReplayActive()) {
+			return "Offline reward delivery is active. Recovery is blocked until it finishes.";
+		}
+		var manager = plugin.getUserManager().getDataManager();
+		Row row = manager.withSharedSqlBackend(uuid, (type, storage) -> {
+			var columns = storage.readRow(type);
+			return columns.isEmpty() ? null : Row.from(columns);
+		});
+		if (row == null) return "No stored VotingPlugin user found for " + uuid;
+		if ("status".equals(action)) return preview(actor, uuid, row);
 
-	private String resolve(String actor, UUID uuid, VotingPluginUser user, String action, String token) {
 		Preview preview = previews.get(uuid);
-		if (preview == null || token == null || !preview.token().equals(token)
-				|| preview.expiresAt() < System.currentTimeMillis()) {
-			return "Invalid or expired recovery token; run /av OfflineVoteRecovery " + uuid + " status";
+		boolean implicit = token == null || token.isEmpty();
+		if (preview == null || preview.expiresAt <= System.currentTimeMillis()
+				|| (implicit ? !preview.actor.equals(actor) : !preview.token.equals(token))) {
+			return "Invalid or expired recovery token. No changes made. Request status again.";
 		}
-		if (!previews.remove(uuid, preview)) {
-			return "Recovery preview has already been used; inspect again";
+		if (!preview.revision.equals(row.revision())) {
+			previews.remove(uuid, preview);
+			return "Recovery state changed. Request status again.";
 		}
-		user.reconcileOfflineVoteRewardBatch(preview.pending(), preview.queued(), action);
+		if (manager.hasSharedSqlBackend() && !quiesced) {
+			String command = "/av OfflineVoteRecovery " + target + " " + action + (implicit ? "" : " " + token);
+			var confirmation = confirmations.request(actor, command + " " + uuid + " " + preview.token);
+			if (confirmation != MaintenanceConfirmation.Result.CONFIRMED) {
+				return confirmation == MaintenanceConfirmation.Result.FULL
+						? "Confirmation capacity reached. No changes made." : MaintenanceConfirmation.prompt(command);
+			}
+		}
+		if (!previews.remove(uuid, preview)) return "Preview already used. Inspect again.";
+		user.reconcileOfflineVoteRewardBatch(row.pending(), OfflineVoteBatch.split(row.queue()), action, preview.revision);
 		plugin.getLogger().warning("Offline reward recovery applied: UUID=" + uuid + ", mode="
 				+ action + ", operator=" + actor);
 		return "Offline reward recovery applied (" + action + ") for " + uuid
-				+ ". Remaining new votes are unchanged unless the confirmed prefix was removed.";
+				+ (action.equals("partial") || action.equals("unknown") ? GUIDANCE : ". Later votes retained.");
 	}
 
-	private static boolean hasPrefix(List<String> queue, List<String> pending) {
-		return queue.size() >= pending.size() && queue.subList(0, pending.size()).equals(pending);
+	private UUID lookup(String target) {
+		try {
+			UUID id = UUID.fromString(target);
+			return id.toString().equalsIgnoreCase(target) ? id : null;
+		} catch (IllegalArgumentException invalid) {
+			if (!target.matches("[A-Za-z0-9_]{1,16}")) return null;
+		}
+		List<UUID> matches = new ArrayList<>();
+		plugin.getUserManager().forEachUserKeys((id, columns) -> {
+			if (matches.size() < 2 && target.equalsIgnoreCase(Row.value(columns, "PlayerName"))) matches.add(id);
+		}, ignored -> {});
+		return matches.size() == 1 ? matches.get(0) : null;
 	}
 
-	private record Preview(String token, List<String> pending, List<String> queued, long expiresAt) { }
+	private String list() {
+		List<String> entries = new ArrayList<>();
+		int[] total = {0};
+		plugin.getUserManager().forEachUserKeys((id, columns) -> {
+			String marker = Row.value(columns, "OfflineVotesRewardPending");
+			if (!marker.isEmpty() && ++total[0] <= 50) {
+				entries.add(id + " pending=" + OfflineVoteBatch.split(marker).size());
+			}
+		}, ignored -> {});
+		return "Pending offline reward batches=" + total[0] + " (up to 50 shown) " + String.join(", ", entries);
+	}
+
+	private static final String GUIDANCE = " Quarantined. Audit command, economy and inventory records. "
+			+ "Manually supply only verified missing effects, then preview and mark delivered. Keep unknowns fenced.";
+
+	private String preview(String actor, UUID uuid, Row row) {
+		var pending = row.pending();
+		int count = OfflineVoteBatch.split(row.queue()).size();
+		var journal = OfflineVoteJournal.read(row.raw());
+		String details = journal.describe();
+		if (pending.isEmpty()) {
+			previews.remove(uuid);
+			return "No pending offline reward batch for " + uuid + ". Queued votes=" + count + details;
+		}
+		String guidance = " Verify quiescence and confirm partial or unknown before any manual grants.";
+		if (!journal.matches(row.marker())) {
+			details = " legacy stage=unknown";
+		} else if (journal.phase == OfflineVoteJournal.Phase.READY && row.prefix()
+				&& row.marker().endsWith(OfflineVoteJournal.DELIMITER)) {
+			guidance = journal.ackOnly() ? " Only queue acknowledgment remains. Do not grant again."
+					: " Automatic resume at next replay. Do not grant manually.";
+		}
+		long now = System.currentTimeMillis();
+		previews.entrySet().removeIf(entry -> entry.getValue().expiresAt <= now);
+		if (previews.size() >= 128 && !previews.containsKey(uuid)) return "Preview capacity reached. Try again later.";
+		String token = UUID.randomUUID().toString();
+		previews.put(uuid, new Preview(actor, token, row.revision(), now + PREVIEW_TTL_MILLIS));
+		return "Offline reward recovery for " + uuid + ": pending=" + pending.size() + ", queued=" + count
+				+ ", prefixMatches=" + row.prefix() + details + guidance
+				+ " Use /av OfflineVoteRecovery " + uuid + " delivered " + token
+				+ " or omit the token from this console within 5 minutes. Actions: delivered, retry (no effects), "
+				+ "partial, unknown, already-cleared.";
+	}
+
+	private record Preview(String actor, String token, String revision, long expiresAt) { }
 }

@@ -10,8 +10,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.mockingDetails;
+import com.bencodez.advancedcore.api.user.UserStorage;
+import com.bencodez.advancedcore.core.user.storage.SqlUserStorage;
+import com.bencodez.simpleapi.sql.Column;
+import com.bencodez.simpleapi.sql.data.DataValueString;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
@@ -46,6 +49,14 @@ class OfflineVoteRewardRecoveryServiceTest {
 			call.getArgument(0, Runnable.class).run();
 			return null;
 		}).when(worker).execute(any(Runnable.class));
+		var manager = plugin.getUserManager().getDataManager();
+		var storage = mock(SqlUserStorage.class);
+		when(storage.readRow(UserStorage.SQLITE)).thenAnswer(call -> List.of(
+				new Column("OfflineVotes", new DataValueString(String.join("%line%", user.getOfflineVotes()))),
+				new Column("OfflineVotesRewardPending", new DataValueString(String.join("%line%", user.getPendingOfflineVoteRewardBatch()))),
+				new Column("OfflineVoteJournal", new DataValueString(""))));
+		doAnswer(call -> call.<java.util.function.BiFunction<UserStorage, SqlUserStorage, ?>>getArgument(1)
+				.apply(UserStorage.SQLITE, storage)).when(manager).withSharedSqlBackend(eq(UUID_VALUE), any());
 		service = new OfflineVoteRewardRecoveryService(plugin);
 	}
 
@@ -63,12 +74,11 @@ class OfflineVoteRewardRecoveryServiceTest {
 
 		service.handle("Console", UUID_VALUE.toString(), "delivered", "wrong-token", result::set);
 		assertTrue(result.get().contains("Invalid or expired"));
-		verify(user, never()).reconcileOfflineVoteRewardBatch(any(), any(), any());
+		assertTrue(resolutions().isEmpty());
 
 		service.handle("Console", UUID_VALUE.toString(), "delivered", token, result::set);
 		assertTrue(result.get().contains("recovery applied"));
-		verify(user).reconcileOfflineVoteRewardBatch(eq(List.of("Site1")),
-				eq(List.of("Site1")), eq("delivered"));
+		assertEquals(List.of(List.of(List.of("Site1"), List.of("Site1"), "delivered")), resolutions());
 
 		service.handle("Console", UUID_VALUE.toString(), "delivered", token, result::set);
 		assertTrue(result.get().contains("Invalid or expired"));
@@ -81,7 +91,7 @@ class OfflineVoteRewardRecoveryServiceTest {
 		service.handle("Console", UUID_VALUE.toString(), "status", "", result::set);
 		assertTrue(result.get().contains("delivery is active"));
 		assertFalse(result.get().contains("delivered "));
-		verify(user, never()).reconcileOfflineVoteRewardBatch(any(), any(), any());
+		assertTrue(resolutions().isEmpty());
 	}
 
 	@Test
@@ -95,8 +105,7 @@ class OfflineVoteRewardRecoveryServiceTest {
 		int start = result.get().indexOf(marker) + marker.length();
 		String token = result.get().substring(start, result.get().indexOf(' ', start));
 		service.handle("Console", UUID_VALUE.toString(), "already-cleared", token, result::set);
-		verify(user).reconcileOfflineVoteRewardBatch(eq(List.of("Site1")), eq(List.of("NewVote")),
-				eq("already-cleared"));
+		assertEquals(List.of(List.of(List.of("Site1"), List.of("NewVote"), "already-cleared")), resolutions());
 	}
 
 	@Test
@@ -104,7 +113,7 @@ class OfflineVoteRewardRecoveryServiceTest {
 		AtomicReference<String> result = new AtomicReference<>();
 		service.handle("Console", "invalid-uuid", "retry", "token", result::set);
 		assertTrue(result.get().startsWith("Invalid UUID"));
-		verify(user, never()).reconcileOfflineVoteRewardBatch(any(), any(), any());
+		assertTrue(resolutions().isEmpty());
 	}
 	@Test
 	void sharedSqlRecoveryRequiresRepeatedIdenticalCommand() {
@@ -117,12 +126,11 @@ class OfflineVoteRewardRecoveryServiceTest {
 
 		service.handle("Console", UUID_VALUE.toString(), "delivered", token, result::set);
 		assertTrue(result.get().contains("ALL backend servers"));
-		verify(user, never()).reconcileOfflineVoteRewardBatch(any(), any(), any());
+		assertTrue(resolutions().isEmpty());
 
 		service.handle("Console", UUID_VALUE.toString(), "delivered", token, result::set);
 		assertTrue(result.get().contains("recovery applied"));
-		verify(user).reconcileOfflineVoteRewardBatch(eq(List.of("Site1")),
-				eq(List.of("Site1")), eq("delivered"));
+		assertEquals(List.of(List.of(List.of("Site1"), List.of("Site1"), "delivered")), resolutions());
 	}
 
 	@Test
@@ -140,9 +148,55 @@ class OfflineVoteRewardRecoveryServiceTest {
 		assertTrue(result.get().contains("Invalid or expired"));
 		service.handle("Console", UUID_VALUE.toString(), "delivered", replacement, result::set);
 		assertTrue(result.get().contains("No changes made"));
-		verify(user, never()).reconcileOfflineVoteRewardBatch(any(), any(), any());
+		assertTrue(resolutions().isEmpty());
 		service.handle("Console", UUID_VALUE.toString(), "delivered", replacement, result::set);
-		verify(user).reconcileOfflineVoteRewardBatch(any(), any(), eq("delivered"));
+		assertEquals("delivered", resolutions().getFirst().get(2));
 	}
 
+
+	@Test
+	void tokenlessPreviewRejectsChangedQueueAndRequiresSameConsole() {
+		AtomicReference<String> result = new AtomicReference<>();
+		service.handle("Console", UUID_VALUE.toString(), "status", "", result::set);
+		service.handle("Other", UUID_VALUE.toString(), "retry", "", result::set);
+		assertTrue(resolutions().isEmpty());
+		when(user.getOfflineVotes()).thenReturn(new ArrayList<>(List.of("Site1", "Later")));
+		service.handle("Console", UUID_VALUE.toString(), "retry", "", result::set);
+		assertTrue(resolutions().isEmpty());
+		service.handle("Console", UUID_VALUE.toString(), "status", "", result::set);
+		service.handle("Console", UUID_VALUE.toString(), "retry", "", result::set);
+		assertEquals("retry", resolutions().getFirst().get(2));
+	}
+
+	private List<List<Object>> resolutions() {
+		return mockingDetails(user).getInvocations().stream()
+				.filter(call -> call.getMethod().getName().equals("reconcileOfflineVoteRewardBatch"))
+				.map(call -> {
+					assertTrue(call.<String>getArgument(3).matches("[0-9a-f]{64}"));
+					return java.util.Arrays.asList(call.getArguments()).subList(0, 3);
+				}).toList();
+	}
+
+	@Test
+	void listsPendingAndRejectsAmbiguousNames() {
+		AtomicReference<String> result = new AtomicReference<>();
+		var manager = plugin.getUserManager();
+		var columns = new ArrayList<>(List.of(new Column("PlayerName", new DataValueString("Alex")),
+				new Column("OfflineVotesRewardPending", new DataValueString("Site1"))));
+		var duplicate = new java.util.concurrent.atomic.AtomicBoolean();
+		doAnswer(call -> {
+			var visitor = call.<java.util.function.BiConsumer<UUID, ArrayList<Column>>>getArgument(0);
+			visitor.accept(UUID_VALUE, columns);
+			if (duplicate.get()) visitor.accept(UUID.randomUUID(), columns);
+			return null;
+		}).when(manager).forEachUserKeys(any(), any());
+		service.handle("Console", "list", "list", "", result::set);
+		assertTrue(result.get().contains(UUID_VALUE + " pending=1"));
+		service.handle("Console", "aLex", "status", "", result::set);
+		assertTrue(result.get().contains("prefixMatches=true"));
+		duplicate.set(true);
+		service.handle("Console", "Alex", "retry", "", result::set);
+		assertTrue(result.get().contains("ambiguous"));
+		assertTrue(resolutions().isEmpty());
+	}
 }

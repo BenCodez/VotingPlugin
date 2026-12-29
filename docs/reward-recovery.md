@@ -8,8 +8,8 @@ restart or timeout does not prove that a reward was never delivered.
 These console-only commands inspect and reconcile that state. They do not grant
 rewards or change vote totals. They require `VotingPlugin.Admin` or the respective
 `VotingPlugin.Commands.AdminVote.OfflineVoteRecovery` /
-`VotingPlugin.Commands.AdminVote.NameMCLikeRecovery` permission. Use the exact
-stored player UUID, rather than a player name.
+`VotingPlugin.Commands.AdminVote.NameMCLikeRecovery` permission. Use the stored UUID for NameMC.
+OfflineVoteRecovery also accepts an exact, unique stored player name.
 
 ## Before making a recovery change
 
@@ -35,32 +35,82 @@ applies to the current shared SQLite runtime.
 
 Confirmation is an **operator acknowledgement**, not a distributed lock or
 server-verified proof that other backends are idle. Keep other database writers
-and vote/reward ingress stopped until reconciliation finishes. The existing
-five-minute, single-use recovery preview token remains mandatory; confirmation
-cannot bypass its state checks. A different action, UUID, or token needs a fresh
+and vote/reward ingress stopped until reconciliation finishes. A five-minute, single-use preview remains mandatory.
+For offline votes the same console can omit the token. NameMC still requires it. A different action, UUID, or token needs a fresh
 confirmation. Expired confirmations, reloads, and restarts do not authorize a
 mutation. At most 128 pending console identities are retained per confirmation
 owner; excess requests fail without changing data until capacity is available.
 
 ## Offline vote batches
 
-Run from the server console (omit the leading slash there):
+Run from the server console. Omit the leading slash there.
 
 ```text
-/av OfflineVoteRecovery <uuid> status
-/av OfflineVoteRecovery <uuid> delivered <token>
-/av OfflineVoteRecovery <uuid> retry <token>
-/av OfflineVoteRecovery <uuid> already-cleared <token>
+/av OfflineVoteRecovery list
+/av OfflineVoteRecovery <uuid|name> status
+/av OfflineVoteRecovery <uuid|name> partial [token]
+/av OfflineVoteRecovery <uuid|name> unknown [token]
+/av OfflineVoteRecovery <uuid|name> delivered [token]
+/av OfflineVoteRecovery <uuid|name> retry [token]
+/av OfflineVoteRecovery <uuid|name> already-cleared [token]
 ```
 
+List shows the total and up to 50 pending UUIDs. Name lookup scans stored names
+case-insensitively and rejects duplicates. Use the UUID for nonstandard names.
+Status binds the preview to this queue, pending prefix and journal revision.
+On shared storage, repeat the same resolution command only after quiescing writers.
+Request status again after any state change, including an appended vote.
+
+- `partial` or `unknown` records the decision and retains quarantine. Compare the
+  batch time and stage with economy transactions, inventory records and command
+  audit logs. Verify each site occurrence separately. Confirm quarantine with
+  `partial` or `unknown` before making manual grants. Manually supply only
+  confirmed missing effects. Leave uncertain effects quarantined. Once every
+  effect is accounted for, request a new preview and use `delivered`.
 - `delivered`: after verifying all effects were delivered, remove only the
   reviewed original queue prefix and its pending marker in one storage write.
   Votes appended after that batch remain queued.
 - `retry`: after verifying **no** effects were delivered, clear the pending
   marker while retaining the original votes for normal reward processing.
+  A batch with completed stages rejects whole-batch retry.
 - `already-cleared`: remove only an orphaned marker when audit evidence shows
   that the original prefix was already removed. A nonmatching prefix alone is
   not evidence of delivery. The command rejects a still-matching prefix.
+
+For example, with 36 pending and 144 queued, a matching prefix proves only
+that the site names match. After verified delivery, `delivered` leaves the
+108 later votes in order. If delivery is unknown, all 144 stay queued.
+
+### Automatic recovery and rollback
+
+The JAR registers one additional user column, `OfflineVoteJournal`. No setup
+or data conversion is needed. On first replay, a legacy marker without matching
+evidence acquires an unknown disposition. It never grants anything automatically.
+The existing queue and pending columns remain readable by older builds. New
+markers have a trailing list delimiter that old readers ignore. This distinguishes
+a later old-build marker even if every site name repeats. Quiesce all writers
+before rollback. Keep all three columns and use the older manual recovery
+procedure for any pending marker. Old writers do not participate in stage claims.
+
+Each new batch has an ID. Stage zero evaluates AnySite once with the original
+count. Each occurrence then checkpoints EverySite and the site-specific reward
+separately. The number after # is the one-based queue position. For a missing
+or disabled site, restore its configuration before the next replay. The affected
+stage stays unstarted. Replays use the currently loaded rewards. On the next normal
+replay, READY resumes at the first unstarted stage. At stage `ack` only the
+prefix removal is retried. A worker transaction claims each stage before dispatch.
+STARTED without a durable completion and UNKNOWN both require reconciliation.
+Never infer success from a scheduler accepting work or from elapsed time.
+
+A checkpoint means AdvancedCore returned normal completion, including denied
+and no-op rewards. Individual commands, money and item deliveries inside a
+stage have no independent transactional receipts. Check external records for
+those effects. Storage or scheduler failure can prevent recording a cause,
+leaving the last committed fence as the evidence. Each player retains the
+latest batch and up to 12 failure or resolution events with epoch milliseconds,
+stage, outcome and up to six exception types. Messages and command contents
+are excluded. Repeated local replay warnings are limited to one per player
+per five minutes with up to 1,024 remembered players.
 
 Legacy queue entries contain site names, not unique vote occurrence IDs. If new
 votes from the same sites resemble an old prefix, do not guess which votes to

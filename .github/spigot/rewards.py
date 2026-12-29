@@ -16,6 +16,7 @@ import zipfile
 
 import yaml
 
+from identity import sql, TABLE
 from platforms import JAVA21, ROOT, database, install_backend, write
 from smoke import configure, server
 
@@ -95,6 +96,29 @@ def install(folder, kind, port, db, name):
     return folder, command, port
 
 
+def check_legacy_recovery(console):
+    """Use a synthetic, never-connected player in this runner's fresh rewards schema."""
+    player = "RecoveryTest"
+    uid = "ba40530e-b876-43d5-b980-377bee532ee9"
+    pending = "%line%".join(["QueuedSite"] * 36)
+    later = "%line%".join(["OnlineSite"] * 108)
+    sql("rewards", f"INSERT INTO {TABLE} (UUID, PlayerName, OfflineVotes, OfflineVotesRewardPending) "
+                   f"VALUES ('{uid}', '{player}', '{pending}%line%{later}', '{pending}')")
+    console.expect(f"{uid} pending=36", "av OfflineVoteRecovery list")
+    command = f"av OfflineVoteRecovery {player}"
+    for action in ("partial", "delivered"):
+        console.send(f"{command} status")
+        console.expect("pending=36, queued=144, prefixMatches=true")
+        console.send(f"{command} {action}")
+        console.expect("No changes made.*ALL backend servers")
+        console.send(f"{command} {action}")
+        console.expect(rf"recovery applied \({action}\) for {uid}")
+    remaining = sql("rewards", f"SELECT OfflineVotes FROM {TABLE} WHERE UUID='{uid}' "
+                               "AND OfflineVotesRewardPending=''")
+    if remaining != [later]:
+        raise AssertionError("Expected only the 108 appended votes after legacy recovery")
+
+
 def run(kind, storage):
     root = ROOT / f"rewards-{kind}-{storage}"
     db = database("rewards") if storage == "mysql" else None
@@ -139,6 +163,7 @@ def run(kind, storage):
         with joined(survival, console, queued):
             queued.expect("queued")
             points(console, queued, 10)
+            console.expect("No pending offline reward batch .*Queued votes=0", "av OfflineVoteRecovery QueuedVoter status")
         with joined(survival, console, online):
             console.send("adminvote vote OnlineVoter OnlineSite")
             online.expect("online")
@@ -167,6 +192,8 @@ def run(kind, storage):
             with joined(survival, console, player):
                 player.expect(*rewards)
                 points(console, player, amount)
+        if db:
+            check_legacy_recovery(console)
     # Nothing was given again while the players left and the server stopped.
     online.expect("online", "throws", "delayed")
     queued.expect("queued")

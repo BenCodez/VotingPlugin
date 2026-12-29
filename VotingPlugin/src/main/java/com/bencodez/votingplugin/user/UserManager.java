@@ -63,6 +63,7 @@ public class UserManager {
 		manager.addKey(new UserDataKeyString("OfflineVotes").setColumnType("MEDIUMTEXT"));
 		// Register both recovery markers before SQL schema and cache publication.
 		manager.addKey(new UserDataKeyString("OfflineVotesRewardPending").setColumnType("MEDIUMTEXT"));
+		manager.addKey(new UserDataKeyString(OfflineVoteJournal.KEY).setColumnType("MEDIUMTEXT"));
 		manager.addKey(new UserDataKeyBoolean("NameMCLikeRewardPending"));
 		// Existing NameMC claim state must also be readable/writable in shared SQL.
 		manager.addKey(new UserDataKeyBoolean("NameMCLikeRewardClaimed"));
