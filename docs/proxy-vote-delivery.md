@@ -56,8 +56,10 @@ opening the connector. It can retry a receipt release only when the local
 receipt journal identifies the exact release delivery for this backend,
 vote ID and subchannel. The proxy redelivers the original message. Normal
 processing writes or confirms the tombstone and sends the release acknowledgement.
-An expired release record still in the journal can identify this control
-message without extending the vote deduplication window.
+Looking up an expired release record still in the journal does not renew
+it. When the release is redelivered, normal processing creates a fresh
+24-hour tombstone if the previous one expired. During that window, the
+backend treats another vote with the same ID as a duplicate.
 
 A missing or compacted-away receipt leaves the callback fenced. Ordinary
 vote callbacks with uncertain effects also stay fenced. Never delete the
