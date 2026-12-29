@@ -3899,12 +3899,13 @@ public abstract class VotingPluginProxy {
 		if (!quarantineInFlightVotePartyProxyCommandForReplacement()) {
 			throw new IllegalStateException("In-flight vote-party command must be durably quarantined before proxy runtime replacement");
 		}
-		controlServicesGeneration.incrementAndGet();
 		synchronized (controlLifecycleLock) {
 			ControlConnector connector = controlConnector;
 			if (connector != null && !connector.reserveRuntimeReplacement()) {
 				throw new IllegalStateException("Control result must be acknowledged before proxy runtime replacement");
 			}
+			// Only now, so that a refused replacement keeps an already queued Control restart.
+			controlServicesGeneration.incrementAndGet();
 			controlLifecycleExecutor.shutdown();
 			stopControlServicesLocked(true);
 		}
