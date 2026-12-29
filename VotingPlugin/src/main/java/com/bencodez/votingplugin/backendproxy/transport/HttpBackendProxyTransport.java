@@ -19,7 +19,10 @@ import com.bencodez.simpleapi.servercomm.http.HttpClientCredentialStore;
 import com.bencodez.simpleapi.servercomm.http.HttpConnectionCode;
 import com.bencodez.simpleapi.servercomm.http.HttpEnvelopeWireCodec;
 import com.bencodez.simpleapi.servercomm.http.HttpTlsIdentity;
+import com.bencodez.simpleapi.servercomm.http.VotingPluginReceiptRecovery;
 import com.bencodez.votingplugin.VotingPluginMain;
+import com.bencodez.votingplugin.backendproxy.cache.ProcessedVoteCache;
+import com.bencodez.votingplugin.proxy.VotingPluginWire;
 import com.bencodez.votingplugin.proxy.security.TransportEnvelopeEncryption;
 import com.bencodez.votingplugin.proxy.security.TransportEnvelopeEncryption.Domain;
 import com.bencodez.votingplugin.proxy.security.TransportEnvelopeHttpCodec;
@@ -38,6 +41,7 @@ public final class HttpBackendProxyTransport implements BackendProxyTransport {
 	private static final long SHUTDOWN_FLUSH_SECONDS = 5L;
 	private static final ConcurrentHashMap<Path, Semaphore> DIRECTORY_OWNERS = new ConcurrentHashMap<>();
 	private final VotingPluginMain plugin;
+	private final ProcessedVoteCache receipts;
 	private HttpEnvelopeWireCodec wireCodec;
 	private final java.util.concurrent.atomic.AtomicBoolean encryptionFailureLogged = new java.util.concurrent.atomic.AtomicBoolean();
 	private final Object lifecycle = new Object();
@@ -74,11 +78,13 @@ public final class HttpBackendProxyTransport implements BackendProxyTransport {
 	private final java.util.concurrent.atomic.AtomicBoolean queueWarning = new java.util.concurrent.atomic.AtomicBoolean();
 
 	public HttpBackendProxyTransport(VotingPluginMain plugin) {
-		this.plugin = plugin;
+		this(plugin, null, null);
 	}
 
-	HttpBackendProxyTransport(VotingPluginMain plugin, TransportEnvelopeEncryption encryption) {
+	HttpBackendProxyTransport(VotingPluginMain plugin, TransportEnvelopeEncryption encryption,
+			ProcessedVoteCache receipts) {
 		this.plugin = plugin;
+		this.receipts = receipts;
 		if (encryption != null) wireCodec = createWireCodec(encryption);
 	}
 
@@ -151,7 +157,7 @@ public final class HttpBackendProxyTransport implements BackendProxyTransport {
 	}
 
 	HttpBackendProxyTransport recreatePrepared() {
-		HttpBackendProxyTransport restored = new HttpBackendProxyTransport(plugin);
+		HttpBackendProxyTransport restored = new HttpBackendProxyTransport(plugin, null, receipts);
 		restored.wireCodec = wireCodec;
 		synchronized (lifecycle) {
 			// Startup and handoff queues are one FIFO from the caller's perspective.
@@ -340,6 +346,9 @@ public final class HttpBackendProxyTransport implements BackendProxyTransport {
 			HttpClientCredentialStore.EnrolledClient enrolled = HttpClientCredentialStore.loadEnrolled(directory);
 			if (!enrolled.profile().serverId().equals(HttpTlsIdentity.canonicalServerId(serverId)))
 				throw new IllegalStateException("Persisted HTTP identity belongs to a different backend Server name");
+			// The previous connector has drained and the enrolled identity matches.
+			// Repair before the new connector loads and exclusively owns the journal.
+			if (receipts != null) VotingPluginReceiptRecovery.recover(directory, serverId, receipts);
 			replacement = new HttpBackendTransportConnector(directory, envelope -> {
 				dispatchAfterPublication(messageHandler, envelope);
 			}, wireCodec);
@@ -424,6 +433,12 @@ public final class HttpBackendProxyTransport implements BackendProxyTransport {
 	void dispatchAfterPublication(GlobalMessageHandler messageHandler, JsonEnvelope envelope) {
 		if (!awaitInboundPublication())
 			throw new IllegalStateException("HTTP transport closed before inbound publication");
+		// Receipt releases already enter the handler's asynchronous release or
+		// ordered lane. Waiting for a Bukkit tick here can strand RUNNING at stop.
+		if (VotingPluginWire.SUB_VOTE_DELIVERY_RECEIPT_RELEASE.equals(envelope.getSubChannel())) {
+			messageHandler.onMessage(envelope);
+			return;
+		}
 		dispatchIncoming(messageHandler, envelope,
 				System.nanoTime() + TimeUnit.SECONDS.toNanos(INCOMING_DISPATCH_SECONDS));
 	}

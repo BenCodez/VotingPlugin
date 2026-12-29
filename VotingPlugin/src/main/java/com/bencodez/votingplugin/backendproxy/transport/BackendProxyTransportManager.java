@@ -79,7 +79,7 @@ public class BackendProxyTransportManager {
 			transport = new SocketBackendProxyTransport(plugin);
 			break;
 		case HTTP:
-			transport = new HttpBackendProxyTransport(plugin, httpEncryption);
+			transport = new HttpBackendProxyTransport(plugin, httpEncryption, processedVoteCache);
 			break;
 		case REDIS:
 			transport = new RedisBackendProxyTransport(plugin, processedVoteCache);

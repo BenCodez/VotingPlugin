@@ -1,0 +1,196 @@
+package com.bencodez.votingplugin.tests.backendproxy.transport;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Logger;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import com.bencodez.simpleapi.servercomm.codec.JsonEnvelope;
+import com.bencodez.simpleapi.servercomm.global.GlobalMessageHandler;
+import com.bencodez.simpleapi.servercomm.http.HttpBackendTransportConnector;
+import com.bencodez.simpleapi.servercomm.http.HttpEnrollmentAuthority;
+import com.bencodez.simpleapi.servercomm.http.HttpProxyTransportServer;
+import com.bencodez.simpleapi.servercomm.http.HttpTlsIdentity;
+import com.bencodez.simpleapi.servercomm.http.VotingPluginReceiptRecovery;
+import com.bencodez.votingplugin.VotingPluginMain;
+import com.bencodez.votingplugin.backendproxy.cache.ProcessedVoteCache;
+import com.bencodez.votingplugin.backendproxy.messaging.BackendProxyMessageRouter.OrderedVoteOutcome;
+import com.bencodez.votingplugin.backendproxy.voteparty.BackendVotePartySync;
+import com.bencodez.votingplugin.backendproxy.messaging.BackendProxyMessageRouter;
+import com.bencodez.votingplugin.backendproxy.transport.BackendProxyTransportManager;
+import com.bencodez.votingplugin.proxy.BungeeMethod;
+import com.bencodez.votingplugin.proxy.VotingPluginWire;
+import com.bencodez.votingplugin.tests.proxy.ReliableVoteDeliveryOutboxAccess;
+import com.bencodez.votingplugin.user.VotingPluginUser;
+
+class HttpReceiptReleaseRecoveryTest {
+	@TempDir Path root;
+
+	// Independent fixture for the deployed v1 wire identity, including phase and destination.
+	private static String id(String phase, String server, UUID vote, String channel) {
+		return UUID.nameUUIDFromBytes(String.join("\0", "VotingPlugin:reliable-outbox:v1", phase,
+				server, channel, vote.toString()).getBytes(StandardCharsets.UTF_8)).toString();
+	}
+
+	@Test
+	void expiredReleaseIsOnlyEvidenceForTheInterruptedControlMessage() throws Exception {
+		var file = root.resolve("BackendProcessedVotes.dat");
+		var vote = UUID.randomUUID();
+		var compacted = UUID.randomUUID();
+		Files.writeString(file, "VP-VOTE-RECEIPTS-1\nR\t" + vote + "\t1\n" + compacted + "\t1\n");
+		var cache = new ProcessedVoteCache(file);
+		var journal = Files.createDirectories(root.resolve("http-transport-inbound-deliveries"));
+		String release = id("release", "alpha", vote, "VoteOnline");
+		String rejected = id("release", "alpha", compacted, "VoteDelayRejected");
+		String ordinary = id("vote", "alpha", vote, "VoteOnline");
+		for (String key : List.of(release, rejected, ordinary)) {
+			Files.writeString(journal.resolve(key + ".running"), key);
+		}
+		VotingPluginReceiptRecovery.recover(root, "Alpha", cache);
+		assertFalse(Files.exists(journal.resolve(release + ".running")));
+		assertFalse(Files.exists(journal.resolve(rejected + ".running")));
+		assertTrue(Files.exists(journal.resolve(ordinary + ".running")));
+		assertTrue(cache.reserve(vote), "expiry still applies to ordinary vote deduplication");
+		assertTrue(cache.reserve(compacted));
+	}
+
+	@Test
+	void incompleteEvidenceAndNonRunningStatesRemainFenced() throws Exception {
+		var vote = UUID.randomUUID();
+		var file = root.resolve("BackendProcessedVotes.dat");
+		Files.writeString(file, "VP-VOTE-RECEIPTS-1\nR\t" + vote + "\t1");
+		var cache = new ProcessedVoteCache(file);
+		var journal = Files.createDirectories(root.resolve("http-transport-inbound-deliveries"));
+		String key = id("release", "alpha", vote, "Vote");
+		var marker = journal.resolve(key + ".running");
+		Files.writeString(marker, key);
+		VotingPluginReceiptRecovery.recover(root, "alpha", cache);
+		assertTrue(Files.exists(marker));
+		assertTrue(cache.complete(vote));
+		String reserved = id("release", "alpha", vote, "VoteOnline");
+		String completed = id("release", "alpha", vote, "VoteDelayRejected");
+		Files.writeString(journal.resolve(reserved + ".reserved"), reserved);
+		Files.writeString(journal.resolve(completed + ".completed"), completed);
+		Files.writeString(marker, "invalid");
+		assertThrows(java.io.IOException.class, () -> VotingPluginReceiptRecovery.recover(root, "alpha", cache));
+		assertTrue(Files.exists(marker));
+		Files.writeString(marker, key);
+		VotingPluginReceiptRecovery.recover(root, "alpha", cache);
+		VotingPluginReceiptRecovery.recover(root, "alpha", cache);
+		assertFalse(Files.exists(marker));
+		assertTrue(Files.exists(journal.resolve(reserved + ".reserved")));
+		assertTrue(Files.exists(journal.resolve(completed + ".completed")));
+	}
+
+	@Test
+	void interruptedReleasesResumeBeforeAndAfterTombstoneWithoutRepeatingPoints() throws Exception {
+		var plugin = mock(VotingPluginMain.class, RETURNS_DEEP_STUBS);
+		when(plugin.getDataFolder()).thenReturn(root.toFile());
+		when(plugin.getLogger()).thenReturn(Logger.getAnonymousLogger());
+		when(plugin.getBungeeSettings().getServer()).thenReturn("alpha");
+		when(plugin.getBungeeSettings().getHttpConnectionCode()).thenReturn("");
+		when(plugin.getOptions().getServer()).thenReturn("alpha");
+		when(plugin.getBungeeSettings().isPerServerPoints()).thenReturn(true);
+		when(plugin.getConfigFile().getPointsOnVote()).thenReturn(3);
+		var user = mock(VotingPluginUser.class);
+		when(plugin.getVotingPluginUserManager().getVotingPluginUser(any(UUID.class), anyString())).thenReturn(user);
+		var receiptFile = root.resolve("BackendProcessedVotes.dat");
+		var receipts = new ProcessedVoteCache(receiptFile);
+		var initial = new BackendProxyMessageRouter(plugin, null, null,
+				mock(BackendVotePartySync.class), receipts);
+		var outboxFile = root.resolve("reliable.dat");
+		var first = new ReliableVoteDeliveryOutboxAccess(outboxFile);
+		var identity = HttpTlsIdentity.loadOrCreate(root.resolve("proxy"), "localhost");
+		var authority = new HttpEnrollmentAuthority(identity, root.resolve("authority"));
+		var outgoing = root.resolve("outgoing");
+		var credentials = root.resolve("http");
+		var ids = new UUID[] {UUID.randomUUID(), UUID.randomUUID()};
+		var votes = new JsonEnvelope[ids.length];
+		var interrupted = new CountDownLatch(ids.length);
+		int port;
+		try (var proxy = new HttpProxyTransportServer(new InetSocketAddress("localhost", 0),
+				identity, authority, outgoing, ignored -> {})) {
+			proxy.start();
+			port = proxy.port();
+			var code = authority.createConnectionCode("alpha", proxy.endpoint("localhost"), Duration.ofMinutes(5));
+			HttpBackendTransportConnector.enroll(code, "alpha", credentials);
+			for (int i = 0; i < ids.length; i++) {
+				UUID vote = ids[i];
+				votes[i] = VotingPluginWire.requestVoteDeliveryAcknowledgement(VotingPluginWire.vote(
+						"Fixture", UUID.randomUUID().toString(), "site", 10L, true, true, "", vote, false, false, 1, 1));
+				assertTrue(first.offer("alpha", votes[i]));
+				initial.handleOrderedVote(votes[i], result -> assertEquals(OrderedVoteOutcome.COMPLETE, result));
+				verify(user, times(i + 1)).addPoints(3);
+				assertTrue(first.acknowledgeCompletion("alpha", vote, "Vote"));
+				assertTrue(proxy.send("alpha", id("release", "alpha", vote, "Vote"),
+						VotingPluginWire.voteDeliveryReceiptRelease("alpha", vote, "Vote")));
+			}
+			var retired = new java.util.concurrent.atomic.AtomicBoolean();
+			try (var client = new HttpBackendTransportConnector(credentials, message -> {
+				if (ids[1].toString().equals(message.getFields().get(VotingPluginWire.K_VOTE_ID)))
+					retired.set(receipts.releaseCompletedReceipt(ids[1]));
+				interrupted.countDown();
+				throw new IllegalStateException("interrupted before acknowledgment");
+			})) {
+				client.start();
+				assertTrue(interrupted.await(10, TimeUnit.SECONDS));
+				assertTrue(retired.get());
+			}
+		}
+		var journal = credentials.resolve("http-transport-inbound-deliveries");
+		for (UUID vote : ids) assertTrue(Files.exists(journal.resolve(id("release", "alpha", vote, "Vote") + ".running")));
+		var unrelated = List.of(id("vote", "alpha", ids[0], "Vote"),
+				id("release", "beta", ids[0], "Vote"), id("release", "alpha", UUID.randomUUID(), "Vote"));
+		for (String key : unrelated) Files.writeString(journal.resolve(key + ".running"), key);
+
+		var restored = new ProcessedVoteCache(receiptFile);
+		var pending = new ReliableVoteDeliveryOutboxAccess(outboxFile);
+		var transportAcks = new CountDownLatch(ids.length);
+		var applicationAcks = new CountDownLatch(ids.length);
+		try (var proxy = new HttpProxyTransportServer(new InetSocketAddress("localhost", port), identity,
+				authority, outgoing, received -> {
+					var ack = received.envelope();
+					if (VotingPluginWire.SUB_VOTE_DELIVERY_RECEIPT_RELEASE_ACK.equals(ack.getSubChannel())
+							&& pending.acknowledgeReceiptRelease(received.serverId(),
+									UUID.fromString(ack.getFields().get(VotingPluginWire.K_VOTE_ID)),
+									ack.getFields().get(VotingPluginWire.K_VOTE_DELIVERY_SUBCHANNEL))) applicationAcks.countDown();
+				}, (server, key) -> transportAcks.countDown())) {
+			proxy.start();
+			var manager = new BackendProxyTransportManager(plugin, restored);
+			var messages = new GlobalMessageHandler() {
+				@Override public void sendMessage(JsonEnvelope envelope) { manager.send(envelope); }
+			};
+			var router = new BackendProxyMessageRouter(plugin, null, null,
+					mock(BackendVotePartySync.class), restored);
+			router.register(messages, BungeeMethod.HTTP);
+			try {
+				manager.start(BungeeMethod.HTTP, messages, false);
+				manager.validate();
+				assertEquals(2, pending.size());
+				manager.activateAfterPublication();
+				assertTrue(applicationAcks.await(12, TimeUnit.SECONDS), "release acknowledgments missing");
+				assertTrue(transportAcks.await(12, TimeUnit.SECONDS), "transport acknowledgments missing");
+				assertEquals(0, new ReliableVoteDeliveryOutboxAccess(outboxFile).size());
+				for (var vote : votes) router.handleOrderedVote(vote,
+						result -> assertEquals(OrderedVoteOutcome.COMPLETE, result));
+				verify(user, times(2)).addPoints(3);
+				for (String key : unrelated) assertTrue(Files.exists(journal.resolve(key + ".running")));
+			} finally {
+				manager.close();
+			}
+		}
+		assertFalse(HttpProxyTransportServer.hasPersistedDeliveries(outgoing));
+	}
+}

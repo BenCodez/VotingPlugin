@@ -51,6 +51,18 @@ attempt because reward execution and the receipt cannot be committed atomically.
 Stronger exactly once reward execution would require a separate reward API and
 storage design.
 
+During HTTP startup, the backend checks interrupted `.running` callbacks before
+opening the connector. It can retry a receipt release only when the local
+receipt journal identifies the exact release delivery for this backend,
+vote ID and subchannel. The proxy redelivers the original message. Normal
+processing writes or confirms the tombstone and sends the release acknowledgement.
+An expired release record still in the journal can identify this control
+message without extending the vote deduplication window.
+
+A missing or compacted-away receipt leaves the callback fenced. Ordinary
+vote callbacks with uncertain effects also stay fenced. Never delete the
+inbound journal to unblock a queue, since that could repeat rewards.
+
 HTTP retains its existing request recovery and also uses the completion outbox
 after capability discovery. The generic outbox covers plugin messaging, Redis,
 MQTT, MySQL, sockets, and HTTP. No reward data model or Bukkit vote ordering
