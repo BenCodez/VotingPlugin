@@ -149,10 +149,21 @@ public class VoteSite {
 	 */
 	public java.util.concurrent.CompletionStage<Void> giveRewardsAsync(VotingPluginUser user,
 			boolean online, boolean bungee) {
+		return giveEverySiteRewardsAsync(user, online, bungee)
+				.thenCompose(ignored -> giveSiteRewardsAsync(user, online, bungee));
+	}
+
+	/** Separate completion boundaries for durable offline replay. */
+	public java.util.concurrent.CompletionStage<Void> giveEverySiteRewardsAsync(VotingPluginUser user,
+			boolean online, boolean bungee) {
 		return createRewardBuilder(plugin.getConfigVoteSites().getEverySiteRewardPath(), online, bungee)
-				.sendAsync(user).thenCompose(ignored ->
-						createRewardBuilder(plugin.getConfigVoteSites().getRewardsPath(key), online, bungee)
-								.sendAsync(user));
+				.sendAsync(user);
+	}
+
+	public java.util.concurrent.CompletionStage<Void> giveSiteRewardsAsync(VotingPluginUser user,
+			boolean online, boolean bungee) {
+		return createRewardBuilder(plugin.getConfigVoteSites().getRewardsPath(key), online, bungee)
+				.sendAsync(user);
 	}
 
 	private RewardBuilder createRewardBuilder(String path, boolean online, boolean bungee) {

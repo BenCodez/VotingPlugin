@@ -40,7 +40,6 @@ import com.bencodez.advancedcore.api.user.usercache.UserDataCache;
 import com.bencodez.simpleapi.messages.MessageAPI;
 import com.bencodez.simpleapi.sql.data.DataValue;
 import com.bencodez.simpleapi.sql.data.DataValueInt;
-import com.bencodez.simpleapi.sql.data.DataValueString;
 import com.bencodez.simpleapi.time.ParsedDuration;
 import com.bencodez.votingplugin.VotingPluginMain;
 import com.bencodez.votingplugin.placeholders.PlaceHolders;
@@ -210,9 +209,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param voteSiteName the name of the vote site
 	 */
 	public void addOfflineVote(String voteSiteName) {
-		ArrayList<String> offlineVotes = getOfflineVotes();
-		offlineVotes.add(voteSiteName);
-		setOfflineVotes(offlineVotes);
+		new OfflineVoteBatch(plugin, this).append(voteSiteName);
 	}
 
 	/**
@@ -2300,17 +2297,38 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		return confirmed;
 	}
 
+	private void warnOfflineReplay(Throwable failure) {
+		while (failure instanceof java.util.concurrent.CompletionException && failure.getCause() != null) {
+			failure = failure.getCause();
+		}
+		if (!(failure instanceof OfflineVoteFailure)) {
+			OfflineVoteFailure.report(plugin, getUUID(), "admission", OfflineVoteFailure.Reason.ADMISSION, false);
+		}
+	}
+
+	// Even an empty prepare retires the snapshot, as does the final ACK.
+	// Refresh on the worker immediately before login or generic rewards.
+	private void continueAfterOfflineReplay(Runnable continuation) {
+		try {
+			OfflineVoteBatch.refreshSnapshot(plugin, UUID.fromString(getUUID()));
+		} catch (RuntimeException unavailable) {
+			OfflineVoteFailure.report(plugin, getUUID(), "continuation", OfflineVoteFailure.Reason.CACHE, false);
+			return;
+		}
+		continuation.run();
+	}
+
 	/** Dependent work always returns to storage, even for a no-op replay. */
 	public void offVoteAndThen(Player player, Runnable continuation) {
 		offVoteAsync(player).whenComplete((ignored, failure) -> {
 			if (failure != null) {
-				plugin.getLogger().warning("Offline vote replay remains pending for " + getUUID() + ": " + failure);
+				warnOfflineReplay(failure);
 				return;
 			}
 			try {
-				plugin.getUserManager().getDataManager().getTimer().execute(continuation);
+				plugin.getUserManager().getDataManager().getTimer().execute(() -> continueAfterOfflineReplay(continuation));
 			} catch (RuntimeException rejected) {
-				plugin.getLogger().warning("Offline replay continuation rejected for " + getUUID() + ": " + rejected);
+				OfflineVoteFailure.report(plugin, getUUID(), "continuation", OfflineVoteFailure.Reason.CONTINUATION, false);
 			}
 		});
 	}
@@ -2330,22 +2348,25 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * replay completion. The continuation runs on the storage worker.
 	 */
 	public void offVoteWithCapturedTopVoterIgnoreAndThen(boolean currentTopVoterIgnore, Runnable continuation) {
-		plugin.getUserManager().getDataManager().getTimer().execute(() -> {
-			try {
-				cache();
-				offVoteWithCapturedTopVoterIgnoreAsync(currentTopVoterIgnore)
-						.whenComplete((ignored, failure) -> {
-							if (failure != null) {
-								plugin.getLogger().warning("Offline vote replay remains pending for "
-										+ getUUID() + ": " + failure);
-							} else {
-								continuation.run();
-							}
-						});
-			} catch (RuntimeException failure) {
-				plugin.getLogger().warning("Offline vote replay could not start for " + getUUID() + ": " + failure);
-			}
-		});
+		try {
+			plugin.getUserManager().getDataManager().getTimer().execute(() -> {
+				try {
+					cache();
+					offVoteWithCapturedTopVoterIgnoreAsync(currentTopVoterIgnore)
+							.whenComplete((ignored, failure) -> {
+								if (failure != null) {
+									warnOfflineReplay(failure);
+								} else {
+									continueAfterOfflineReplay(continuation);
+								}
+							});
+				} catch (RuntimeException failure) {
+					warnOfflineReplay(failure);
+				}
+			});
+		} catch (java.util.concurrent.RejectedExecutionException rejected) {
+			throw OfflineVoteFailure.report(plugin, getUUID(), "admission", OfflineVoteFailure.Reason.ADMISSION, false);
+		}
 	}
 
 	/**
@@ -2388,82 +2409,12 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 		confirmed.whenComplete((ignored, failure) -> IN_FLIGHT_OFFLINE_VOTE_REWARDS.remove(uuid, confirmed));
 		try {
 			if (isTopVoterIgnore() != currentTopVoterIgnore) setTopVoterIgnore(currentTopVoterIgnore);
-			if (!getPendingOfflineVoteRewardBatch().isEmpty()) {
-				beforeRewardEffects.run();
-				throw new IllegalStateException("Earlier offline-vote rewards require reconciliation for " + uuid);
-			}
-			ArrayList<String> offlineVotes = new ArrayList<>(getOfflineVotes());
-			if (offlineVotes.isEmpty()) {
-				confirmed.complete(null);
-				return confirmed;
-			}
-			getUserData().setStringList(OFFLINE_VOTES_REWARD_PENDING_KEY, new ArrayList<>(offlineVotes), false);
-			beforeRewardEffects.run();
-
-			CompletionStage<Void> rewards = plugin.getRewardHandler().giveRewardAsync(this,
-					plugin.getSpecialRewardsConfig().getData(),
-					plugin.getSpecialRewardsConfig().getAnySiteRewardsPath(),
-					new RewardOptions().setOnline(false)
-							.addPlaceholder("votes", Integer.toString(offlineVotes.size())));
-			if (rewards == null) throw new IllegalStateException("Missing offline reward completion");
-			for (String name : offlineVotes) {
-				VoteSite site = plugin.getVoteSiteManager().resolveVoteSite(name, true);
-				if (site != null) {
-					plugin.debug("Giving offline site reward: " + name);
-					rewards = rewards.thenCompose(ignored -> site.giveRewardsAsync(this, false, false));
-				} else {
-					plugin.debug("Site doesn't exist: " + name);
-				}
-			}
-
-			rewards.whenComplete((ignored, failure) -> {
-				if (failure != null) {
-					confirmed.completeExceptionally(failure);
-					return;
-				}
-				try {
-					plugin.getUserManager().getDataManager().getTimer().execute(() -> {
-						try {
-							cache();
-							ArrayList<String> current = getOfflineVotes();
-							if (current.size() < offlineVotes.size()
-									|| !current.subList(0, offlineVotes.size()).equals(offlineVotes)
-									|| !getPendingOfflineVoteRewardBatch().equals(offlineVotes)) {
-								throw new IllegalStateException(
-										"Offline reward batch changed before confirmation for " + uuid);
-							}
-							ArrayList<String> remaining = new ArrayList<>(
-									current.subList(offlineVotes.size(), current.size()));
-							// A crash between flushes leaves the pending recovery fence.
-							// Flush both columns as ONE storage transaction. No crash
-							// window may expose a cleared queue with its old pending marker.
-							commitDeliveredOfflineVoteBatch(remaining);
-							confirmed.complete(null);
-						} catch (RuntimeException | Error commitFailure) {
-							confirmed.completeExceptionally(commitFailure);
-						}
-					});
-				} catch (RuntimeException | Error submissionFailure) {
-					confirmed.completeExceptionally(submissionFailure);
-				}
-			});
-			return confirmed;
+			new OfflineVoteBatch(plugin, this).replay(beforeRewardEffects, confirmed);
 		} catch (RuntimeException | Error failure) {
 			confirmed.completeExceptionally(failure);
-			return confirmed;
 		}
-	}
-
-	/**
-	 * Atomically finish a delivered offline-reward batch on the user-data worker.
-	 * AdvancedCore's setValues sends one registered-column write transaction
-	 * (including MySQL/SQLite) instead of two independently committed setters.
-	 */
-	private void commitDeliveredOfflineVoteBatch(ArrayList<String> remaining) {
-		HashMap<String, DataValue> updates = new HashMap<>();
-		updates.put("OfflineVotes", new DataValueString(String.join("%line%", remaining)));
-		updates.put(OFFLINE_VOTES_REWARD_PENDING_KEY, new DataValueString(""));
-		getUserData().setValues(updates);
+		// Cancellation by a listener must not release the owner fence.
+		return confirmed.thenApply(ignored -> null);
 	}
 
 	/** Storage-worker-only snapshot for previewing/reconciling an ambiguous grant. */
@@ -2486,31 +2437,12 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 */
 	public void reconcileOfflineVoteRewardBatch(List<String> expectedPending, List<String> expectedQueued,
 			String resolution) {
-		if (isOfflineVoteRewardReplayActive()) {
-			throw new IllegalStateException("Offline rewards are still active for " + getUUID());
-		}
-		ArrayList<String> pending = getPendingOfflineVoteRewardBatch();
-		ArrayList<String> queued = getOfflineVotes();
-		if (pending.isEmpty() || !pending.equals(expectedPending) || !queued.equals(expectedQueued)) {
-			throw new IllegalStateException("Offline reward recovery state changed; preview again");
-		}
-		boolean prefixMatches = queued.size() >= pending.size()
-				&& queued.subList(0, pending.size()).equals(pending);
-		if ("delivered".equalsIgnoreCase(resolution)) {
-			if (!prefixMatches) throw new IllegalStateException("Delivered prefix no longer matches stored queue");
-			commitDeliveredOfflineVoteBatch(new ArrayList<>(
-					queued.subList(pending.size(), queued.size())));
-			return;
-		} else if ("retry".equalsIgnoreCase(resolution)) {
-			if (!prefixMatches) throw new IllegalStateException("Retry prefix no longer matches stored queue");
-			// The operator has checked that no external effects were delivered.
-		} else if ("already-cleared".equalsIgnoreCase(resolution)) {
-			if (prefixMatches) throw new IllegalStateException(
-					"Original votes still look queued; use delivered after verifying effects");
-		} else {
-			throw new IllegalArgumentException("Unknown recovery resolution");
-		}
-		getUserData().setStringList(OFFLINE_VOTES_REWARD_PENDING_KEY, new ArrayList<>(), false);
+		reconcileOfflineVoteRewardBatch(expectedPending, expectedQueued, resolution, null);
+	}
+
+	void reconcileOfflineVoteRewardBatch(List<String> pending, List<String> queued, String resolution, String revision) {
+		if (isOfflineVoteRewardReplayActive()) throw new IllegalStateException("Offline rewards are active");
+		new OfflineVoteBatch(plugin, this).resolve(pending, queued, revision, resolution.toLowerCase(java.util.Locale.ROOT));
 	}
 
 	/**
@@ -2928,14 +2860,7 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param offlineVotes the list of offline votes
 	 */
 	public void setOfflineVotes(ArrayList<String> offlineVotes) {
-		ArrayList<String> pending = getPendingOfflineVoteRewardBatch();
-		if ((!pending.isEmpty() && (offlineVotes.size() < pending.size()
-				|| !offlineVotes.subList(0, pending.size()).equals(pending)))
-				|| (pending.isEmpty() && isOfflineVoteRewardReplayActive())) {
-			throw new IllegalStateException("Offline rewards are active or require reconciliation for "
-					+ getUUID() + "; use /av OfflineVoteRecovery before replacing the queue");
-		}
-		getUserData().setStringList("OfflineVotes", offlineVotes);
+		new OfflineVoteBatch(plugin, this).replace(List.copyOf(offlineVotes));
 	}
 
 	private boolean deferMysqlPointMutation() {

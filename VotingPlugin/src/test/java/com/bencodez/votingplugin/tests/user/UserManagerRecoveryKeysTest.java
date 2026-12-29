@@ -29,6 +29,7 @@ class UserManagerRecoveryKeysTest {
 		org.mockito.Mockito.verify(storage, org.mockito.Mockito.atLeastOnce()).addKey(registered.capture());
 		List<String> names = registered.getAllValues().stream().map(UserDataKey::getKey).toList();
 		assertTrue(names.contains("OfflineVotes"), "Legacy queue stays registered");
+		assertTrue(names.contains("OfflineVoteJournal"));
 		assertTrue(names.contains("OfflineVotesRewardPending"), "Durable pending vote batch must be registered");
 		assertTrue(names.contains("NameMCLikeRewardPending"), "Durable NameMC pending marker must be registered");
 		assertTrue(names.contains("NameMCLikeRewardClaimed"), "Existing NameMC claim field must be registered");

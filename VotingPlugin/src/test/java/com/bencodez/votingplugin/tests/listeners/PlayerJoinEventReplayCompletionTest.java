@@ -288,6 +288,11 @@ class PlayerJoinEventReplayCompletionTest {
 			when(event.getUuid()).thenReturn(uuid.toString());
 			when(event.getPlayer()).thenReturn(player);
 			when(event.isUserInStorage()).thenReturn(hasData);
+			var cache = mock(com.bencodez.advancedcore.api.user.usercache.UserDataCache.class);
+			when(cache.hasPublishedStorageSnapshot()).thenReturn(true);
+			var storageId = UUID.fromString(user.getUUID());
+			when(plugin.getUserManager().getDataManager().getUserDataCache()).thenReturn(
+					new java.util.concurrent.ConcurrentHashMap<>(java.util.Map.of(storageId, cache)));
 			java.util.concurrent.ScheduledExecutorService storageTimer =
 					plugin.getUserManager().getDataManager().getTimer();
 			doAnswer(call -> {
