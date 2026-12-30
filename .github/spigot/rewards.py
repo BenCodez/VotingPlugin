@@ -42,7 +42,8 @@ SITES = {
     # A blank slot must not end the list or replay the preceding command.
     "CommandSite": dict(Commands=["say CI-command-before-%player%", "", "/ ",
                                   "say CI-command-after-%player%"]),
-    "ThrowSite": reward("throws", "cithrow live"),
+    # Keep the failed command in slot 3, after a valid command and a blank.
+    "ThrowSite": reward("throws", "", "cithrow live"),
     "DelayedSite": reward("delayed", Delayed=dict(Enabled=True, Seconds=DELAY)),
 }
 
@@ -92,7 +93,8 @@ def install(folder, kind, port, db, name):
     config = yaml.safe_load((data / "Config.yml").read_text())
     config["PointsOnVote"] = 0
     write(data / "Config.yml", config)
-    write(data / "VoteSites.yml", {"VoteSites": {
+    # Reproduce the reported inline reward exactly, including the empty entry.
+    write(data / "VoteSites.yml", {"EverySiteReward": {"Commands": [""]}, "VoteSites": {
         site: dict(Enabled=True, Name=site, ServiceSite=site, VoteURL="https://example.invalid/",
                    VoteDelay=24, Rewards=rewards) for site, rewards in SITES.items()}})
     # On a shared database a delayed reward belongs to the server with this name.
@@ -211,6 +213,11 @@ def run(kind, storage):
     # Nothing was given again while the players left and the server stopped.
     online.expect("online", "throws", "delayed")
     queued.expect("queued")
+    # CiThrow succeeds on a second invocation. Count attempts across all boots
+    # so an accidental retry cannot hide behind that success.
+    attempts = sum(log.read_text(errors="replace").count("CI-throw-attempt live") for log in online.logs)
+    if attempts != 1:
+        raise AssertionError(f"Expected one failed command attempt across all boots, got {attempts}")
     for player in commands:
         player.expect("command")
 
