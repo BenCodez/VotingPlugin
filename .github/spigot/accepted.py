@@ -4,11 +4,11 @@ Every synthetic voter gets one accepted vote, so its name identifies that vote i
 A lost vote is a missing effect. A duplicated vote is a second effect or a higher total.
 """
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import os
 import shutil
-import threading
+import subprocess
 import time
-import uuid
 
 from features import vote
 from identity import sql, TABLE
@@ -53,8 +53,21 @@ def saved(schema, player, votes, points, queued=None):
     print("Verified saved vote", player.name, votes, points, repr(queued))
 
 
+@contextmanager
+def locked(schema):
+    """Hold the vote table, so that no received vote can be saved. Yields the release."""
+    with subprocess.Popen(["mysql", "-uroot", "--batch", "--skip-column-names", "--unbuffered", schema],
+                          env=dict(os.environ, MYSQL_PWD="root"), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as session:
+        session.stdin.write(f"LOCK TABLES {TABLE} WRITE; SELECT 'locked';\n")
+        session.stdin.flush()
+        if session.stdout.readline().strip() != "locked":
+            raise AssertionError("The vote table was not locked")
+        yield session.stdin.close
+
+
 def standalone():
-    """Real Votifier votes on one server, across a kill, a stop right after receipt and clean restarts."""
+    """Real Votifier votes on one server, across a kill, a stop during processing and clean restarts."""
     root = ROOT / "accepted-votifier"
     db = database("accepted")
     data, command = install_backend(root / "server", "paper", 25566, VERSION)
@@ -86,11 +99,10 @@ def standalone():
     def received(player, count):
         wait(f"receipt {count} of {player.name}", lambda: receipts(player) == count)
 
-    def race(player):
-        try:
-            vote(key, player.name, SITE, barrier)
-        except (OSError, AssertionError):
-            pass  # The listener was already closed. This vote must have no receipt.
+    def handed_over():
+        file = data / "VotifierVoteQueue.yml"
+        text = file.read_text(errors="replace") if file.exists() else ""
+        return [player.name for player in stopped if player.name in text]
 
     with booted(backend, everyone) as console:
         key.write_bytes(base64.b64decode((receiver / "rsa/public.key").read_bytes()))
@@ -122,41 +134,41 @@ def standalone():
             with client(clients, backend, console, player):
                 player.expect("accepted")
             saved(db["Database"], player, 1, POINTS, "")
-        # Stop at the first receipt. Votes still in progress must move to the durable queue.
-        barrier = threading.Barrier(len(stopped))
-        with ThreadPoolExecutor(len(stopped)) as pool:
+        # None of these votes can be saved until the stopping server has put votes in its durable queue.
+        with locked(db["Database"]) as release:
             for player in stopped:
-                pool.submit(race, player)
-            wait("a receipt before the stop", lambda: any(receipts(player) for player in stopped))
+                vote(key, player.name, SITE)
+                received(player, 1)
+            if early := handed_over():
+                raise AssertionError(f"Votes were queued before the stop: {early}")
             console.send("stop")
+            wait("votes in the durable queue", handed_over, 30)
+            print("Durable queue while stopping:", handed_over())
+            release()
             console.process.wait(timeout=60)
 
-    accepted = [player for player in stopped if receipts(player)]
-    print("Votes received before the stop:", len(accepted), "of", len(stopped))
     with booted(backend, everyone) as console:
-        for player in accepted:
+        for player in stopped:
             saved(db["Database"], player, 1, 0, SITE)
-        for player in accepted[:3]:
+        for player in stopped[:3]:
             with client(clients, backend, console, player):
                 player.expect("accepted")
         for player in (live, killed):
             with client(clients, backend, console, player):
                 pass
-        for player in (live, queued, killed, *accepted[:3]):
+        for player in (live, queued, killed, *stopped[:3]):
             saved(db["Database"], player, 1, POINTS, "")
-        for player in accepted[3:]:
+        for player in stopped[3:]:
             saved(db["Database"], player, 1, 0, SITE)
     live.expect("accepted", "refused")
-    for player in (queued, killed, *accepted[:3]):
+    for player in (queued, killed, *stopped[:3]):
         player.expect("accepted")
-    refused = ["Bad Name!", "TraceRejected", *(player.name for player in stopped if player not in accepted)]
-    names = ", ".join(f"'{name}'" for name in refused)
-    if rows := sql(db["Database"], f"SELECT PlayerName FROM {TABLE} WHERE PlayerName IN ({names}) AND AllTimeTotal > 0"):
-        raise AssertionError(f"Votes without a receipt were counted: {rows}")
+    if rows := sql(db["Database"], f"SELECT PlayerName FROM {TABLE} WHERE PlayerName IN ('Bad Name!', 'TraceRejected')"):
+        raise AssertionError(f"Rejected votes were saved: {rows}")
 
 
 def proxy():
-    """Votes with a known ID over sockets, with the backend and then the proxy killed around them."""
+    """Votes over sockets, with the backend and then the proxy killed around them."""
     root = ROOT / "accepted-proxy"
     db = dict(database("acceptedproxy"), PublicKeyRetrieval=True)
     data, launch = install_proxy(root / "proxy", False, ("alpha",))
@@ -180,12 +192,9 @@ def proxy():
     delivered, waiting, late = (Player(f"Trace{name}") for name in ("Delivered", "Waiting", "Late"))
     everyone = (delivered, waiting, late)
 
-    def send(console, player, vote_id=None):
-        vote_id = vote_id or str(uuid.uuid4())
-        print("Vote", vote_id, player.name)
-        console.send(f"votingpluginproxy vote {player.name} {SITE} {vote_id}")
+    def send(console, player):
+        console.send(f"votingpluginproxy vote {player.name} {SITE}")
         console.expect(f"Vote sent for {player.name} on {SITE}")
-        return vote_id
 
     def start():
         return server(root / "proxy", launch, "Listening on", "shutdown", True)
@@ -194,16 +203,15 @@ def proxy():
         if (data / "secretkey.key").exists():
             shutil.copy(data / "secretkey.key", plugin)
         with booted(backend, everyone) as console:
-            first = send(front, delivered)
+            send(front, delivered)
             console.expect(f"wire vote received from {delivered.name}/.* on {SITE}", timeout=90)
             delivered.expect("accepted", timeout=60)
             saved(db["Database"], delivered, 1, POINTS)
-            # The site repeats the vote, first with the same ID and then as a new one.
-            for vote_id in (first, None):
-                send(front, delivered, vote_id)
+            # The site repeats the vote.
+            send(front, delivered)
             for player, site, reason in (("Bad!Name", SITE, "Minecraft username"),
                                          ("TraceRejected", "Bad`Site", "service site")):
-                front.send(f"votingpluginproxy vote {player} {site} {uuid.uuid4()}")
+                front.send(f"votingpluginproxy vote {player} {site}")
                 front.expect("Rejected vote with invalid " + reason)
             time.sleep(12)  # The proxy repeats unacknowledged deliveries every ten seconds.
             delivered.expect("accepted")
