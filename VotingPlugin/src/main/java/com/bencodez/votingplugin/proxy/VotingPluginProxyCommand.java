@@ -34,22 +34,28 @@ public class VotingPluginProxyCommand {
 			if (args.length >= 3) {
 				String user = args[1];
 				String site = args[2];
-				UUID voteId;
-				try {
-					voteId = args.length >= 4 ? UUID.fromString(args[3]) : UUID.randomUUID();
-				} catch (IllegalArgumentException invalidId) {
-					return "&cUsage: vote <player> <site> [retry-id]";
+				if (args.length >= 4 && voteId(args[3]) != null) {
+					return "&cNothing was counted. Usage: vote <player> <site>, or retryvote <player> <site> <id> for a failed vote";
 				}
-				try {
-					plugin.vote(user, site, false, true, 0, null, null, voteId);
-					return "&aVote sent for " + user + " on " + site;
-				} catch (IllegalArgumentException mismatchedRetry) {
-					return "&cRetry ID does not match that player and site.";
-				} catch (VotingPluginProxy.VoteRetryException retryable) {
-					return "&cVote could not be stored safely. Retry with: vote " + user + " " + site + " " + voteId;
-				}
+				UUID unfinished = plugin.manualVote(user, site);
+				return unfinished == null ? "&aVote sent for " + user + " on " + site
+						: unfinishedVote(user, site, unfinished);
 			}
-			return "&cUsage: vote <player> <site> [retry-id]";
+			return "&cUsage: vote <player> <site>";
+
+		case "retryvote":
+			UUID retryId = args.length == 4 ? voteId(args[3]) : null;
+			if (retryId == null) return "&cUsage: retryvote <player> <site> <id>";
+			switch (plugin.retryManualVote(args[1], args[2], retryId)) {
+			case FINISHED:
+				return "&aVote sent for " + args[1] + " on " + args[2];
+			case UNFINISHED:
+				return unfinishedVote(args[1], args[2], retryId);
+			case MISMATCH:
+				return "&cNothing was counted. This ID belongs to a vote for another player or site.";
+			default:
+				return "&cNothing was counted. This ID is unknown or its vote is already finished.";
+			}
 
 		case "forcetimechange":
 			if (args.length >= 2) {
@@ -122,6 +128,7 @@ public class VotingPluginProxyCommand {
 		helpBuilder.append("/votingplugin reload - Reload the plugin\n");
 		helpBuilder.append("/votingplugin reloadall - Reload everything\n");
 		helpBuilder.append("/votingplugin vote <player> <site> - Send a vote\n");
+		helpBuilder.append("/votingpluginproxy retryvote <player> <site> <id> - Finish a vote that could not be stored\n");
 		helpBuilder.append("/votingplugin forcetimechange <TimeType> - Force a time change\n");
 		helpBuilder.append("/votingplugin status - Check connection status\n");
 		helpBuilder.append("/votingpluginproxy httpcode <server> - Create a node-bound one-time HTTP connection code\n");
@@ -140,4 +147,16 @@ public class VotingPluginProxyCommand {
 		}
 	}
 
+	private static String unfinishedVote(String user, String site, UUID voteId) {
+		return "&cVote could not be stored safely. Finish it with: retryvote " + user + " " + site + " " + voteId;
+	}
+
+	private static UUID voteId(String value) {
+		try {
+			UUID id = UUID.fromString(value);
+			return id.toString().equalsIgnoreCase(value) ? id : null;
+		} catch (IllegalArgumentException notAnId) {
+			return null;
+		}
+	}
 }

@@ -138,6 +138,9 @@ public abstract class VotingPluginProxy {
 	private static final String REWARD_JOURNAL_TARGET_PREFIX = "__vp_reward_target__:";
 	private TotalsRevisionSequence totalsRevisions;
 	private final Map<UUID, LiveVoteRetryState> liveVoteRetries = new LinkedHashMap<>();
+	/** Failed votes from the vote command. `started` means that this vote already had effects or a queue row. */
+	private record UnfinishedManualVote(String requestIdentity, boolean started) { }
+	private final Map<UUID, UnfinishedManualVote> unfinishedManualVotes = new LinkedHashMap<>();
 	private final Map<UUID, MultiProxyVoteRetry> multiProxyVoteRetries = new LinkedHashMap<>();
 	private final LinkedHashMap<UUID, Boolean> completedMultiProxyVotes = new LinkedHashMap<>();
 	private final Set<String> reliableVoteDeliveryServers = ConcurrentHashMap.newKeySet();
@@ -162,7 +165,6 @@ public abstract class VotingPluginProxy {
 	private static final class LiveVoteRetryState {
 		private String requestIdentity;
 		private VoteTotalsSnapshot totals;
-		private ArrayList<Column> totalsInput;
 		private boolean votePartyApplied;
 		private boolean totalsApplied;
 		private boolean localProxyOrigin;
@@ -6713,6 +6715,58 @@ public abstract class VotingPluginProxy {
 		}
 	}
 
+	/**
+	 * Counts a new vote entered by an administrator, under an ID chosen here.
+	 *
+	 * @return null when finished, otherwise the ID to pass to {@link #retryManualVote}
+	 */
+	public synchronized UUID manualVote(String player, String service) {
+		UUID voteId = UUID.randomUUID();
+		return attemptManualVote(player, service, voteId) ? null : voteId;
+	}
+
+	public enum ManualRetryResult { FINISHED, UNFINISHED, NOT_UNFINISHED, MISMATCH }
+
+	/** Repeats a failed manual vote under its original ID. No other ID is accepted, so nothing is counted twice. */
+	public synchronized ManualRetryResult retryManualVote(String player, String service, UUID voteId) {
+		UnfinishedManualVote unfinished = unfinishedManualVotes.get(voteId);
+		if (unfinished == null) return ManualRetryResult.NOT_UNFINISHED;
+		if (unfinished.started && !hasUnfinishedState(voteId)) {
+			// A queue replay or shutdown settlement completed it in the meantime.
+			unfinishedManualVotes.remove(voteId);
+			return ManualRetryResult.NOT_UNFINISHED;
+		}
+		if (!unfinished.requestIdentity.equals(requestIdentity(player, service))) return ManualRetryResult.MISMATCH;
+		return attemptManualVote(player, service, voteId) ? ManualRetryResult.FINISHED : ManualRetryResult.UNFINISHED;
+	}
+
+	private boolean attemptManualVote(String player, String service, UUID voteId) {
+		try {
+			vote(player, service, false, true, 0L, null, null, voteId);
+			unfinishedManualVotes.remove(voteId);
+			return true;
+		} catch (VoteRetryException retryable) {
+			unfinishedManualVotes.put(voteId,
+					new UnfinishedManualVote(requestIdentity(player, service), hasUnfinishedState(voteId)));
+			if (unfinishedManualVotes.size() > MAX_LIVE_VOTE_RETRIES) {
+				// Forget the oldest attempt that had no effect yet. At most the limit can have one.
+				unfinishedManualVotes.entrySet().stream().filter(entry -> !hasUnfinishedState(entry.getKey()))
+						.map(Map.Entry::getKey).findFirst().ifPresent(unfinishedManualVotes::remove);
+			}
+			return false;
+		}
+	}
+
+	private boolean hasUnfinishedState(UUID voteId) {
+		if (liveVoteRetries.containsKey(voteId)) return true;
+		VoteTimeQueue queued = findQueuedVote(voteId);
+		return queued != null && !queued.isProcessed();
+	}
+
+	private static String requestIdentity(String player, String service) {
+		return player.toLowerCase(Locale.ROOT) + "\u0000" + service.toLowerCase(Locale.ROOT);
+	}
+
 	/** Preserves captured receipt time independently of ordinary processing/cooldown time. */
 	public synchronized void vote(String player, String service, boolean realVote, boolean timeQueue, long queueTime,
 			VoteTotalsSnapshot text, String uuid, UUID voteId, long occurredAt) {
@@ -6943,7 +6997,7 @@ public abstract class VotingPluginProxy {
 						+ MinecraftUsernameValidator.sanitizeForLog(service) + "'");
 				return QueuedVoteResult.TERMINAL;
 			}
-			String requestIdentity = player.toLowerCase(Locale.ROOT) + "\u0000" + service.toLowerCase(Locale.ROOT);
+			String requestIdentity = requestIdentity(player, service);
 			// A platform listener can receive a vote in the small interval after the
 			// replacement gate succeeds and before the platform publishes its fresh
 			// runtime. Tell its bounded retry wrapper to retry against that fresh
@@ -7096,7 +7150,7 @@ public abstract class VotingPluginProxy {
 					|| carriedDelayValidationKnown && carriedDelayValidated;
 			boolean authoritativeDelayValidationKnown = localDelayValidationKnown || carriedDelayValidationKnown;
 			boolean canValidateStandaloneBroadcast = canForwardStandaloneBroadcast(managesTotals);
-			ArrayList<Column> data = retryState == null ? null : retryState.totalsInput;
+			ArrayList<Column> data = null;
 			boolean queueForTimeChange = false;
 
 			// A completion callback can wipe totals and replay older queued votes. Run it
@@ -7210,7 +7264,6 @@ public abstract class VotingPluginProxy {
 							&& queuedVote.getHttpBroadcastDeliveryId(VotingPluginWire.REWARD_ROUTING_MODE_KEY + ":all") != null
 							? restorePlannedRewardServers(queuedVote, voteId) : new LinkedHashSet<>(getAllAvailableServers());
 				}
-				retryState.totalsInput = data;
 				if (queuedVote != null && queuedVote.isTotalsApplied()) {
                     retryState.totals = text != null ? text : VoteOccurrenceMetadata.hasPayload(queuedVote.getTotals())
                             ? VoteTotalsSnapshot.parseStorage(queuedVote.getTotals()) : null;
@@ -7266,6 +7319,10 @@ public abstract class VotingPluginProxy {
 				// Totals processing (primary server OR no multiproxy)
 				if (processesTotals) {
 				if (managesTotals) {
+					if (resumingAfterTotals) {
+						// Another vote can have been saved since the failed attempt.
+						data = getProxyMySQL().getExactQuery(new Column("uuid", new DataValueString(uuid)));
+					}
 					int allTimeTotal = getValue(data, "AllTimeTotal", 1);
 					int monthTotal = getValue(data, "MonthTotal", 1);
 

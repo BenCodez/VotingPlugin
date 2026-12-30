@@ -285,7 +285,8 @@ def standalone(kind, storage, version):
     control.wait("shutdown", control.closed, 30)
 
 
-def neo_receipt(data, vote_id, expected):
+def neo_receipt(data, expected, completed):
+    """Wait for `expected` receipts with matching totals, including `completed`. Returns their vote IDs."""
     deadline = time.monotonic() + 60
     query = ("SELECT DeferredVotes, CompletedDeferredVotes, AllTimeTotal, Points "
              "FROM VotingPlugin_NeoForgeUsers WHERE PlayerName = ?")
@@ -293,14 +294,25 @@ def neo_receipt(data, vote_id, expected):
     while time.monotonic() < deadline:
         with closing(sqlite3.connect(f"file:{data}/VotingPlugin.db?mode=ro", uri=True)) as db:
             for pending, done, votes, points in db.execute(query, (PLAYER,)):
-                if vote_id in str(done) and vote_id not in str(pending):
-                    if (int(votes), int(points)) != (expected, expected * 3):
-                        raise AssertionError(f"NeoForge totals {votes}, points {points}")
-                    print("NeoForge completed", vote_id, votes, points)
-                    return
-                state = "pending" if vote_id in str(pending) else "no matching ID"
+                receipts = re.findall(r"\|([0-9a-f-]{36})", str(done or ""))
+                if len(receipts) >= expected and not pending:
+                    if (len(receipts), int(votes), int(points)) != (expected, expected, expected * 3):
+                        raise AssertionError(f"NeoForge receipts {receipts}, totals {votes}, points {points}")
+                    if not set(completed) <= set(receipts):
+                        raise AssertionError(f"NeoForge lost a receipt of {completed}, has {receipts}")
+                    print("NeoForge completed", receipts, votes, points)
+                    return receipts
+                state = "pending" if pending else f"receipts {receipts}"
         time.sleep(1)
-    raise TimeoutError(f"NeoForge receipt {vote_id}: {state}")
+    raise TimeoutError(f"NeoForge receipt {expected}: {state}")
+
+
+def proxy_vote(proxy, player, site):
+    """Enter a vote on a proxy that manages totals. Returns the ID it chose."""
+    proxy.send(f"votingpluginproxy vote {player} {site}")
+    vote_id = proxy.expect(rf"voteId=([0-9a-f-]{{36}}) for {player}/{site}").group(1)
+    proxy.expect(f"Vote sent for {player} on {site}")
+    return vote_id
 
 
 def queued_vote(directory, vote_id):
@@ -320,9 +332,7 @@ def queue_recovery_vote(proxy, backends, directory, journal):
     if not journal.is_dir():
         raise AssertionError("Beta has no inbound delivery journal")
     backends[1].simulate_outage(journal)
-    vote_id = str(uuid.uuid4())
-    proxy.send(f"votingpluginproxy vote {RECOVERY_PLAYER} FirstSite {vote_id}")
-    proxy.expect(f"Vote sent for {RECOVERY_PLAYER} on FirstSite")
+    vote_id = proxy_vote(proxy, RECOVERY_PLAYER, "FirstSite")
     backends[0].expect(RECOVERY_WIRE)
     verify(backends[0], 1, RECOVERY_PLAYER)
     deadline = time.monotonic() + 30
@@ -529,7 +539,7 @@ def network(suite, method):
             control.network(peer, data, launches, index, method)
             proxy.send("votingpluginproxy status")
             proxy.expect("Checking status with method: " + method)
-            proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite invalid-id")
+            proxy.send(f"votingpluginproxy vote {PLAYER}")
             proxy.expect("Usage: vote <player> <site>")
             if index == 2:
                 if private:
@@ -542,7 +552,7 @@ def network(suite, method):
                 for backend in backends:
                     verify(backend, 1)
                 if neo:
-                    neo_receipt(mod_data, completed[0], 1)
+                    neo_receipt(mod_data, 1, completed)
                 print("Restart preserved first vote", method)
             if index == 2 and method in ("REDIS", "MYSQL") and not bungee:
                 # Drop existing connections with the JVMs still running.
@@ -554,29 +564,27 @@ def network(suite, method):
                 for backend in backends:
                     verify(backend, 1)
             if index == 2 and neo:
-                # Retry the exact ID from before restart. The following distinct
-                # vote is the processing barrier for the final receipt count.
-                proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite {completed[0]}")
-                proxy.expect(f"Vote sent for {PLAYER} on FirstSite")
+                # The completed ID from before the restart cannot be retried. The
+                # following vote is the processing barrier for the final receipt count.
+                proxy.send(f"votingpluginproxy retryvote {PLAYER} FirstSite {completed[0]}")
+                proxy.expect("Nothing was counted")
             if index == 2 and bungee:
-                proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite {uuid.uuid4()}")
+                proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite")
                 proxy.expect(f"Vote sent for {PLAYER} on FirstSite")
-            vote_id = str(uuid.uuid4())
-            proxy.send(f"votingpluginproxy vote {PLAYER} {site} {vote_id}")
+            proxy.send(f"votingpluginproxy vote {PLAYER} {site}")
             proxy.expect(f"Vote sent for {PLAYER} on {site}")
             for backend in backends:
                 backend.expect(f"wire vote received from {PLAYER}/.* on {site}", timeout=90)
                 verify(backend, index)
             if neo:
                 proc.expect(f"CI-Reward-{PLAYER}-{site}")
-                neo_receipt(mod_data, vote_id, index)
-                completed.append(vote_id)
+                completed = neo_receipt(mod_data, index, completed)
             if private and index == 1:
                 recovery = queue_recovery_vote(proxy, backends, outgoing / "beta", journals["beta"])
             if index == 2 and method == "PLUGINMESSAGING":
                 # Send a vote to an online player, then confirm the same account
                 # and balance from the destination after a real proxy transfer.
-                proxy.send(f"votingpluginproxy vote Carrier0 FirstSite {uuid.uuid4()}")
+                proxy.send("votingpluginproxy vote Carrier0 FirstSite")
                 proxy.expect("Vote sent for Carrier0 on FirstSite")
                 for backend in backends:
                     backend.expect("wire vote received from Carrier0/.* on FirstSite", timeout=90)
@@ -589,7 +597,7 @@ def network(suite, method):
         control.wait("proxy shutdown", lambda: control.closed(control.NETWORK), 30)
     if neo:
         # Check on-disk state after the proxy and mod have both stopped.
-        neo_receipt(mod_data, completed[-1], 2)
+        neo_receipt(mod_data, 2, completed)
         log = "\n".join((root / "neoforge" / file).read_text(errors="replace")
                         for file in ("first-boot.log", "console.log"))
         for site in SITES:
