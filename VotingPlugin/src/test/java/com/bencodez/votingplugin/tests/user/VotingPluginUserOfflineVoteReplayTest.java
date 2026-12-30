@@ -920,6 +920,38 @@ class VotingPluginUserOfflineVoteReplayTest {
 	}
 
 	@Test
+	void partialEverySiteCommandFailureCannotRepeatGrantsOnLoginOrRestart() {
+		var first = asyncFixture();
+		var grants = new java.util.concurrent.atomic.AtomicInteger();
+		when(first.site.giveEverySiteRewardsAsync(first.user, false, false)).thenAnswer(call -> {
+			// One command already took effect before Paper rejected the next line.
+			grants.incrementAndGet();
+			return CompletableFuture.failedFuture(new CompletionException(new ArrayIndexOutOfBoundsException(0)));
+		});
+		var attempt = first.user.offVoteWithCapturedTopVoterIgnoreAsync(false).toCompletableFuture();
+		first.anySiteRewards.complete(null);
+		assertThrows(CompletionException.class, attempt::join);
+		assertThrows(CompletionException.class, () -> first.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
+				.toCompletableFuture().join());
+		assertEquals(1, grants.get());
+		verify(first.site, never()).giveSiteRewardsAsync(first.user, false, false);
+
+		var fresh = asyncFixture();
+		fresh.queued.set(new ArrayList<>(List.of("Site1", "Later")));
+		fresh.pending.set(first.pending.get());
+		fresh.journal.set(first.journal.get());
+		fresh.anySiteRewards.complete(null);
+		assertThrows(CompletionException.class, () -> fresh.user.offVoteWithCapturedTopVoterIgnoreAsync(false)
+				.toCompletableFuture().join());
+		assertThrows(IllegalStateException.class, () -> fresh.user.reconcileOfflineVoteRewardBatch(
+				fresh.pending.get(), fresh.queued.get(), "retry"));
+		verify(fresh.site, never()).giveEverySiteRewardsAsync(fresh.user, false, false);
+		verify(fresh.site, never()).giveSiteRewardsAsync(fresh.user, false, false);
+		assertEquals(List.of("Site1"), fresh.pending.get());
+		assertEquals(List.of("Site1", "Later"), fresh.queued.get());
+	}
+
+	@Test
 	void failedSitePersistsRedactedCauseChainAndNeverRepeatsCompletedAnySite() {
 		var f = asyncFixture();
 		when(f.site.giveSiteRewardsAsync(f.user, false, false)).thenReturn(CompletableFuture.failedFuture(
