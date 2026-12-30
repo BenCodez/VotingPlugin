@@ -10,9 +10,10 @@ import com.bencodez.votingplugin.proxy.VotingPluginWire;
 
 /**
  * Shaded with SimpleAPI to use its package-private journal, validation and writer lock.
- * A RUNNING callback normally has an unknown outcome. Only a deterministic release
- * for an already durable vote can be redelivered safely. Its handler idempotently
- * writes a tombstone and repeats the application acknowledgment.
+ * A RUNNING callback normally has an unknown outcome. Two cases are proven by the vote's
+ * durable receipt. A release can be redelivered: its handler idempotently writes a
+ * tombstone and repeats the application acknowledgment. A vote was already counted: it is
+ * completed here, so the redelivery is acknowledged without running the callback.
  */
 public final class VotingPluginReceiptRecovery {
 	private VotingPluginReceiptRecovery() { }
@@ -32,6 +33,9 @@ public final class VotingPluginReceiptRecovery {
 						// require normal authenticated redelivery and callback completion.
 						journal.remove(id);
 					}
+					String counted = VotingPluginWire.reliableHttpDeliveryId("vote", server, vote, channel);
+					if (entries.get(counted) == HttpInboundDeliveryStore.State.RUNNING
+							&& receipts.hasDurableReceipt(vote)) journal.markCompleted(counted);
 				}
 			}
 		} finally {
