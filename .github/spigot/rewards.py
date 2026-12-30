@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 import traceback
 import zipfile
@@ -126,41 +127,54 @@ def check_legacy_recovery(console):
         raise AssertionError("Expected only the 108 appended votes after legacy recovery")
 
 
-def run(kind, storage):
-    root = ROOT / f"rewards-{kind}-{storage}"
-    db = database("rewards") if storage == "mysql" else None
-    survival = install(root / "survival", kind, 25566, db, "survival")
-    lobby = install(root / "lobby", kind, 25567, db, "lobby") if db else None
+def install_clients(root):
     clients = root / "clients"
     clients.mkdir()
     subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
                     "minecraft-protocol@1.68.0"], cwd=clients, check=True)
     shutil.copy(HERE / "player.cjs", clients)
+    return clients
+
+
+@contextmanager
+def booted(backend, players):
+    folder, command, _ = backend
+    with server(folder, command) as console:
+        for player in players:
+            player.logs.append(folder / "console.log")
+        yield console
+    # The next boot renames the log, so keep this one under its own name.
+    saved = folder / f"boot-{len(players[0].logs)}.log"
+    shutil.copy(folder / "console.log", saved)
+    for player in players:
+        player.logs[-1] = saved
+
+
+@contextmanager
+def client(clients, backend, console, player):
+    home = clients / f"{player.name}-{time.monotonic_ns()}"
+    home.mkdir()
+    with server(home, ["node", clients / "player.cjs", str(backend[2]), player.name], "Player ready"):
+        console.expect(f"{player.name} joined the game")
+        yield
+    console.expect(f"{player.name} left the game")
+
+
+def run(kind, storage):
+    root = ROOT / f"rewards-{kind}-{storage}"
+    db = database("rewards") if storage == "mysql" else None
+    survival = install(root / "survival", kind, 25566, db, "survival")
+    lobby = install(root / "lobby", kind, 25567, db, "lobby") if db else None
+    clients = install_clients(root)
     online, queued = Player("OnlineVoter"), Player("QueuedVoter")
     # Command-only rewards also resolve vote totals on the player owner after a claim.
     commands = [Player(f"CommandTest{i}") for i in range(3)] if (kind, storage) == ("paper", "sqlite") else []
 
-    @contextmanager
     def boot(backend):
-        folder, command, _ = backend
-        with server(folder, command) as console:
-            for player in (online, queued, *commands):
-                player.logs.append(folder / "console.log")
-            yield console
-        # The next boot renames the log, so keep this one under its own name.
-        saved = folder / f"boot-{len(online.logs)}.log"
-        shutil.copy(folder / "console.log", saved)
-        for player in (online, queued, *commands):
-            player.logs[-1] = saved
+        return booted(backend, (online, queued, *commands))
 
-    @contextmanager
     def joined(backend, console, player):
-        home = clients / f"{player.name}-{time.monotonic_ns()}"
-        home.mkdir()
-        with server(home, ["node", clients / "player.cjs", str(backend[2]), player.name], "Player ready"):
-            console.expect(f"{player.name} joined the game")
-            yield
-        console.expect(f"{player.name} left the game")
+        return client(clients, backend, console, player)
 
     def points(console, player, amount):
         console.expect(rf"CI-points {player.name} {amount}$", f"vote points {player.name}")
@@ -224,12 +238,17 @@ def run(kind, storage):
 
 def main():
     failed = []
-    for kind, storage in (("paper", "sqlite"), ("paper", "mysql"), ("folia", "sqlite")):
-        name = f"{kind.title()} {storage}"
+    stages = {f"{kind.title()} {storage}": lambda kind=kind, storage=storage: run(kind, storage)
+              for kind, storage in (("paper", "sqlite"), ("paper", "mysql"), ("folia", "sqlite"))}
+    stages["Accepted Votifier votes"] = accepted.standalone
+    stages["Accepted proxy votes"] = accepted.proxy
+    if len(sys.argv) > 2:  # A local run can name single stages.
+        stages = {name: stages[name] for name in sys.argv[2:]}
+    for name, stage in stages.items():
         started = time.monotonic()
         print(f"::group::rewards {name}")
         try:
-            run(kind, storage)
+            stage()
         except Exception:
             traceback.print_exc()
             failed.append(name)
@@ -245,4 +264,5 @@ def main():
 
 
 if __name__ == "__main__":
+    import accepted  # It uses the helpers above.
     main()
