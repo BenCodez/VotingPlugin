@@ -34,22 +34,17 @@ public class VotingPluginProxyCommand {
 			if (args.length >= 3) {
 				String user = args[1];
 				String site = args[2];
-				UUID voteId;
-				try {
-					voteId = args.length >= 4 ? UUID.fromString(args[3]) : UUID.randomUUID();
-				} catch (IllegalArgumentException invalidId) {
-					return "&cUsage: vote <player> <site> [retry-id]";
+				if (args.length >= 4 && isVoteId(args[3])) {
+					return "&cVote IDs are not accepted. Nothing was counted. Usage: vote <player> <site>";
 				}
 				try {
-					plugin.vote(user, site, false, true, 0, null, null, voteId);
+					plugin.manualVote(user, site);
 					return "&aVote sent for " + user + " on " + site;
-				} catch (IllegalArgumentException mismatchedRetry) {
-					return "&cRetry ID does not match that player and site.";
 				} catch (VotingPluginProxy.VoteRetryException retryable) {
-					return "&cVote could not be stored safely. Retry with: vote " + user + " " + site + " " + voteId;
+					return "&cVote could not be stored safely. Enter the same command again to finish it.";
 				}
 			}
-			return "&cUsage: vote <player> <site> [retry-id]";
+			return "&cUsage: vote <player> <site>";
 
 		case "forcetimechange":
 			if (args.length >= 2) {
@@ -140,4 +135,11 @@ public class VotingPluginProxyCommand {
 		}
 	}
 
+	private static boolean isVoteId(String value) {
+		try {
+			return UUID.fromString(value).toString().equalsIgnoreCase(value);
+		} catch (IllegalArgumentException notAnId) {
+			return false;
+		}
+	}
 }

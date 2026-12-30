@@ -7,7 +7,6 @@ import re
 import struct
 import subprocess
 import time
-import uuid
 
 import yaml
 
@@ -43,7 +42,7 @@ def totals(backends, verify, count, periods):
 
 def vote(proxy, backends, site):
     if proxy:
-        proxy.send(f"votingpluginproxy vote {PLAYER} {site} {uuid.uuid4()}")
+        proxy.send(f"votingpluginproxy vote {PLAYER} {site}")
         proxy.expect(f"Vote sent for {PLAYER} on {site}")
         for backend in backends:
             backend.expect(f"wire vote received from {PLAYER}/.* on {site}", timeout=90)

@@ -74,7 +74,7 @@ def run(suite, server, configure, verify, offline_player):
             for backend in backends:
                 verify(backend, 4 + index, ONLINE_PLAYER, 13 + 3 * index)
             if network:
-                proxy.send(f"votingpluginproxy vote {ONLINE_PLAYER} {site} {uuid.uuid4()}")
+                proxy.send(f"votingpluginproxy vote {ONLINE_PLAYER} {site}")
                 proxy.expect(f"Vote sent for {ONLINE_PLAYER} on {site}")
                 for backend in backends:
                     backend.expect(f"wire vote received from {ONLINE_PLAYER}/{ONLINE_ID} on {site}", timeout=90)

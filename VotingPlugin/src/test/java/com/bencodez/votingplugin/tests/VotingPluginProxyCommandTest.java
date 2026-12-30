@@ -1,39 +1,49 @@
 package com.bencodez.votingplugin.tests;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-
-import java.util.UUID;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 
 import com.bencodez.votingplugin.proxy.VotingPluginProxy;
 import com.bencodez.votingplugin.proxy.VotingPluginProxyCommand;
 
 public class VotingPluginProxyCommandTest {
+	private final VotingPluginProxy proxy = mock(VotingPluginProxy.class);
+	private final VotingPluginProxyCommand command = new VotingPluginProxyCommand(proxy);
+
 	@Test
-	void manualVoteReportsRetryableDurabilityFailure() {
-		VotingPluginProxy proxy = mock(VotingPluginProxy.class);
-		doThrow(VotingPluginProxy.VoteRetryException.class).when(proxy)
-				.vote(eq("Player"), eq("Service"), eq(false), eq(true), eq(0L), eq(null), eq(null), any(UUID.class));
-		VotingPluginProxyCommand command = new VotingPluginProxyCommand(proxy);
+	void failedManualVoteIsFinishedByTheSameCommand() {
+		doThrow(VotingPluginProxy.VoteRetryException.class).doNothing().when(proxy).manualVote("Player", "Service");
 
-		String firstResult = command.execute(new String[] { "vote", "Player", "Service" });
-		String retryIdText = firstResult.substring(firstResult.lastIndexOf(' ') + 1);
-		UUID retryId = UUID.fromString(retryIdText);
-		String secondResult = command.execute(new String[] { "vote", "Player", "Service", retryIdText });
+		assertEquals("&cVote could not be stored safely. Enter the same command again to finish it.",
+				command.execute(new String[] { "vote", "Player", "Service" }));
+		assertEquals("&aVote sent for Player on Service",
+				command.execute(new String[] { "vote", "Player", "Service" }));
+		verify(proxy, times(2)).manualVote("Player", "Service");
+	}
 
-		assertEquals("&cVote could not be stored safely. Retry with: vote Player Service " + retryId, firstResult);
-		assertEquals(firstResult, secondResult);
-		ArgumentCaptor<UUID> ids = ArgumentCaptor.forClass(UUID.class);
-		verify(proxy, times(2)).vote(eq("Player"), eq("Service"), eq(false), eq(true), eq(0L), eq(null), eq(null),
-				ids.capture());
-		assertEquals(java.util.List.of(retryId, retryId), ids.getAllValues());
+	@Test
+	void voteIdIsRefusedWithoutCountingAVote() {
+		String result = command.execute(
+				new String[] { "vote", "Player", "Service", "00000000-0000-0000-0000-000000000001" });
+
+		assertTrue(result.contains("Vote IDs are not accepted"));
+		verifyNoInteractions(proxy);
+	}
+
+	@Test
+	void otherExtraWordsAreIgnoredAsInReleasedVersions() {
+		doNothing().when(proxy).manualVote("Player", "Service");
+
+		assertEquals("&aVote sent for Player on Service",
+				command.execute(new String[] { "vote", "Player", "Service", "extra" }));
+		verify(proxy).manualVote("Player", "Service");
 	}
 }

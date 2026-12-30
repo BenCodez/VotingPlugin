@@ -192,6 +192,8 @@ public abstract class VotingPluginProxy {
 		private boolean delayValidated;
 		private boolean delayValidationKnown;
 		private VoteTimeQueue delayRejection;
+		/** An administrator's command owns this retry. No platform listener will repeat it. */
+		private boolean manual;
 
 	}
 
@@ -6713,6 +6715,27 @@ public abstract class VotingPluginProxy {
 		}
 	}
 
+	/**
+	 * Counts a vote entered by an administrator. The ID stays internal, so a completed vote cannot be repeated.
+	 * If an earlier attempt for this player and site is unfinished, this call finishes it under its original ID.
+	 */
+	public synchronized void manualVote(String player, String service) {
+		String requestIdentity = requestIdentity(player, service);
+		UUID voteId = liveVoteRetries.entrySet().stream()
+				.filter(entry -> entry.getValue().manual && requestIdentity.equals(entry.getValue().requestIdentity))
+				.map(Map.Entry::getKey).findFirst().orElseGet(UUID::randomUUID);
+		try {
+			vote(player, service, false, true, 0L, null, null, voteId);
+		} finally {
+			LiveVoteRetryState unfinished = liveVoteRetries.get(voteId);
+			if (unfinished != null) unfinished.manual = true;
+		}
+	}
+
+	private static String requestIdentity(String player, String service) {
+		return player.toLowerCase(Locale.ROOT) + "\u0000" + service.toLowerCase(Locale.ROOT);
+	}
+
 	/** Preserves captured receipt time independently of ordinary processing/cooldown time. */
 	public synchronized void vote(String player, String service, boolean realVote, boolean timeQueue, long queueTime,
 			VoteTotalsSnapshot text, String uuid, UUID voteId, long occurredAt) {
@@ -6943,7 +6966,7 @@ public abstract class VotingPluginProxy {
 						+ MinecraftUsernameValidator.sanitizeForLog(service) + "'");
 				return QueuedVoteResult.TERMINAL;
 			}
-			String requestIdentity = player.toLowerCase(Locale.ROOT) + "\u0000" + service.toLowerCase(Locale.ROOT);
+			String requestIdentity = requestIdentity(player, service);
 			// A platform listener can receive a vote in the small interval after the
 			// replacement gate succeeds and before the platform publishes its fresh
 			// runtime. Tell its bounded retry wrapper to retry against that fresh
