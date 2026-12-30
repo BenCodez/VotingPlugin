@@ -39,7 +39,9 @@ SITES = {
     # Empty lines used to reach Paper after the first grant. The normal
     # login and restart assertions count both markers and the points exactly once.
     "QueuedSite": reward("queued", "", "   ", "/", "/  "),
-    "CommandSite": dict(Commands=["say CI-command-before-%player%", "say CI-command-after-%player%"]),
+    # A blank slot must not end the list or replay the preceding command.
+    "CommandSite": dict(Commands=["say CI-command-before-%player%", "", "/ ",
+                                  "say CI-command-after-%player%"]),
     "ThrowSite": reward("throws", "cithrow live"),
     "DelayedSite": reward("delayed", Delayed=dict(Enabled=True, Seconds=DELAY)),
 }
