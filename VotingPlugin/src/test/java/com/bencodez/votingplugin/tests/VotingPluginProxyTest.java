@@ -1,10 +1,14 @@
 
 package com.bencodez.votingplugin.tests;
 
+import com.bencodez.simpleapi.sql.Column;
+import com.bencodez.simpleapi.sql.data.DataValueInt;
 import com.bencodez.votingplugin.tests.support.ReflectiveAccess;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -608,45 +612,107 @@ public class VotingPluginProxyTest {
 		verify(voteCache, Mockito.times(3)).addServerVoteDurably(Mockito.anyString(), Mockito.any());
 	}
 
-	@Test
-	void manualVoteFinishesItsOwnFailedAttemptAndThenCountsAgain() throws Exception {
+	/** Reward storage for the manual vote tests. The first `failures` writes are refused. */
+	private VotingPluginProxyTestImpl proxyWithFailingVoteStorage(int failures) {
 		VoteCacheHandler voteCache = Mockito.mock(VoteCacheHandler.class);
 		Mockito.when(votingPluginProxy.getConfig().getSendVotesToAllServers()).thenReturn(true);
 		votingPluginProxy.setMethod(BungeeMethod.HTTP);
 		votingPluginProxy.setVoteEnvelopeDeliveryResult(true);
-		// One failure for a vote from a site, one for the manual vote, then storage works.
+		votingPluginProxy.setStandaloneBroadcastForwarding(false);
+		java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
 		Mockito.when(voteCache.addServerVoteDurably(Mockito.anyString(), Mockito.any()))
-				.thenReturn(false, false, true);
+				.thenAnswer(call -> writes.incrementAndGet() > failures);
 		Mockito.when(voteCache.addOnlineVoteDurably(Mockito.anyString(), Mockito.any())).thenReturn(true);
 		Mockito.when(voteCache.updateOnlineVote(Mockito.anyString(), Mockito.any())).thenReturn(true);
 		Mockito.when(voteCache.updateServerVote(Mockito.anyString(), Mockito.any())).thenReturn(true);
 		VotingPluginProxyTestImpl spyProxy = Mockito.spy(votingPluginProxy);
 		Mockito.doReturn(voteCache).when(spyProxy).getVoteCacheHandler();
 		Mockito.doNothing().when(spyProxy).addVoteParty();
-		java.lang.reflect.Field retriesField = VotingPluginProxy.class.getDeclaredField("liveVoteRetries");
-		retriesField.setAccessible(true);
-		java.util.Map<?, ?> retries = (java.util.Map<?, ?>) retriesField.get(spyProxy);
+		return spyProxy;
+	}
+
+	@Test
+	void failedManualVoteIsFinishedOnceUnderItsOriginalId() {
+		VotingPluginProxyTestImpl spyProxy = proxyWithFailingVoteStorage(2);
+
+		java.util.UUID failed = spyProxy.manualVote("Player", "Service");
+		assertNotNull(failed);
+		assertEquals(VotingPluginProxy.ManualRetryResult.MISMATCH,
+				spyProxy.retryManualVote("OtherPlayer", "Service", failed));
+		assertEquals(VotingPluginProxy.ManualRetryResult.MISMATCH,
+				spyProxy.retryManualVote("Player", "OtherService", failed));
+		assertEquals(VotingPluginProxy.ManualRetryResult.UNFINISHED,
+				spyProxy.retryManualVote("Player", "Service", failed));
+		assertEquals(VotingPluginProxy.ManualRetryResult.FINISHED,
+				spyProxy.retryManualVote("player", "service", failed));
+
+		assertEquals(failed.toString(), spyProxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_VOTE_ID));
+		assertEquals(VotingPluginProxy.ManualRetryResult.NOT_UNFINISHED,
+				spyProxy.retryManualVote("Player", "Service", failed));
+		verify(spyProxy).addVoteParty();
+	}
+
+	@Test
+	void everyNormalManualVoteCountsUnderANewId() {
+		VotingPluginProxyTestImpl spyProxy = proxyWithFailingVoteStorage(0);
+
+		assertNull(spyProxy.manualVote("Player", "Service"));
+		String first = spyProxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_VOTE_ID);
+		assertNull(spyProxy.manualVote("Player", "Service"));
+		assertFalse(first.equals(spyProxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_VOTE_ID)));
+		// A completed ID is refused, like one that never existed.
+		for (java.util.UUID id : java.util.List.of(java.util.UUID.fromString(first), java.util.UUID.randomUUID())) {
+			assertEquals(VotingPluginProxy.ManualRetryResult.NOT_UNFINISHED,
+					spyProxy.retryManualVote("Player", "Service", id));
+		}
+		verify(spyProxy, Mockito.times(2)).addVoteParty();
+	}
+
+	@Test
+	void retryOfAVotingSiteVoteStaysWithItsListener() {
+		VotingPluginProxyTestImpl spyProxy = proxyWithFailingVoteStorage(1);
 		java.util.UUID siteVote = java.util.UUID.randomUUID();
 
 		assertThrows(VotingPluginProxy.VoteRetryException.class,
 				() -> spyProxy.vote("Player", "Service", true, false, 0L, null, null, siteVote));
-		assertThrows(VotingPluginProxy.VoteRetryException.class, () -> spyProxy.manualVote("Player", "Service"));
-		verify(spyProxy, Mockito.times(2)).addVoteParty();
-		java.util.Set<Object> unfinished = new java.util.HashSet<>(retries.keySet());
-		assertEquals(2, unfinished.size());
-		unfinished.remove(siteVote);
+		assertEquals(VotingPluginProxy.ManualRetryResult.NOT_UNFINISHED,
+				spyProxy.retryManualVote("Player", "Service", siteVote));
+		verify(spyProxy).addVoteParty();
+	}
 
-		// The same command, in another case, finishes the manual vote and leaves the site's vote alone.
-		spyProxy.manualVote("player", "service");
-		verify(spyProxy, Mockito.times(2)).addVoteParty();
-		assertEquals(java.util.Set.of(siteVote), retries.keySet());
-		String finished = spyProxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_VOTE_ID);
-		assertEquals(unfinished.iterator().next().toString(), finished);
+	@Test
+	void manualVoteCompletedElsewhereCannotBeRetried() {
+		VotingPluginProxyTestImpl spyProxy = proxyWithFailingVoteStorage(1);
+		java.util.UUID failed = spyProxy.manualVote("Player", "Service");
 
-		// Nothing is unfinished any more, so the next command is a new vote.
-		spyProxy.manualVote("Player", "Service");
-		verify(spyProxy, Mockito.times(3)).addVoteParty();
-		assertFalse(finished.equals(spyProxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_VOTE_ID)));
+		// The path a queue replay or shutdown settlement takes, without the command.
+		spyProxy.vote("Player", "Service", false, true, 0L, null, null, failed);
+
+		assertEquals(VotingPluginProxy.ManualRetryResult.NOT_UNFINISHED,
+				spyProxy.retryManualVote("Player", "Service", failed));
+		verify(spyProxy).addVoteParty();
+	}
+
+	@Test
+	void retryAddsToTotalsSavedAfterTheFailedAttempt() throws Exception {
+		VotingPluginProxyTestImpl spyProxy = proxyWithFailingVoteStorage(0);
+		Mockito.when(votingPluginProxy.getConfig().getPrimaryServer()).thenReturn(true);
+		Mockito.when(votingPluginProxy.getConfig().getBungeeManageTotals()).thenReturn(true);
+		Mockito.when(proxyMySQL.containsKeyQuery(Mockito.anyString())).thenReturn(true);
+		java.util.concurrent.atomic.AtomicInteger saved = new java.util.concurrent.atomic.AtomicInteger(10);
+		Mockito.when(proxyMySQL.getExactQuery(Mockito.any())).thenAnswer(call -> new java.util.ArrayList<>(
+				java.util.List.of(new Column("AllTimeTotal", new DataValueInt(saved.get())))));
+		Mockito.doThrow(new IllegalStateException("party persistence failed")).when(spyProxy).addVoteParty();
+
+		java.util.UUID failed = spyProxy.manualVote("Player", "Service");
+		assertNotNull(failed);
+		saved.set(11); // A vote from another site.
+		assertEquals(VotingPluginProxy.ManualRetryResult.FINISHED,
+				spyProxy.retryManualVote("Player", "Service", failed));
+
+		verify(proxyMySQL).update(Mockito.anyString(), Mockito.<java.util.ArrayList<Column>>argThat(update ->
+				update.stream().anyMatch(column -> column.getName().equals("AllTimeTotal")
+						&& column.getValue().getInt() == 12)));
 	}
 
 	@Test

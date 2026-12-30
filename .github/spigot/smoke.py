@@ -564,10 +564,10 @@ def network(suite, method):
                 for backend in backends:
                     verify(backend, 1)
             if index == 2 and neo:
-                # The completed ID from before the restart cannot be entered again. The
+                # The completed ID from before the restart cannot be retried. The
                 # following vote is the processing barrier for the final receipt count.
-                proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite {completed[0]}")
-                proxy.expect("Vote IDs are not accepted")
+                proxy.send(f"votingpluginproxy retryvote {PLAYER} FirstSite {completed[0]}")
+                proxy.expect("Nothing was counted")
             if index == 2 and bungee:
                 proxy.send(f"votingpluginproxy vote {PLAYER} FirstSite")
                 proxy.expect(f"Vote sent for {PLAYER} on FirstSite")
