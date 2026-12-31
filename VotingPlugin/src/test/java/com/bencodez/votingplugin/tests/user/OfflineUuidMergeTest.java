@@ -1,7 +1,6 @@
 package com.bencodez.votingplugin.tests.user;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import java.util.HashMap;
 import java.util.List;
@@ -35,11 +34,10 @@ class OfflineUuidMergeTest {
 	@Test
 	void aSingleRowUnderAWrongIdKeepsEveryValue() {
 		assertEquals(
-				Map.of("AllTimeTotal", 2, "Points", 6, "OfflineRewards", "first", "OfflineVotes", "First%line%Later",
-						"DayVoteStreak", 1, "BestDayVoteStreak", 4, "VoteStreak_daily", "2026-12-31|3|1|true||0||3",
+				Map.of("AllTimeTotal", 2, "Points", 6, "OfflineRewards", "first", "DayVoteStreak", 1, "BestDayVoteStreak", 4, "VoteStreak_daily", "2026-12-31|3|1|true||0||3",
 						"SomethingElse", "kept"),
 				merged(List.of(row("uuid", "old", "PlayerName", "Alice", "AllTimeTotal", 2, "Points", 6, "OfflineRewards",
-						"first", "OfflineVotes", "First%line%Later", "DayVoteStreak", 1, "BestDayVoteStreak", 4,
+						"first", "DayVoteStreak", 1, "BestDayVoteStreak", 4,
 						"VoteStreak_daily", "2026-12-31|3|1|true||0||3", "SomethingElse", "kept"))));
 	}
 
@@ -47,23 +45,32 @@ class OfflineUuidMergeTest {
 	void totalsAreAddedAndWhatIsOwedIsJoined() {
 		Map<String, Object> merged = merged(List.of(
 				row("AllTimeTotal", 2, "MonthTotal-DECEMBER-2026", 2, "Points", 6, "OfflineRewards", "a%line%b",
-						"OfflineRewardslobby", "c", "OfflineVotes", "First", "TimedRewards", "x//1", "UnClaimedChoices", "y"),
+						"OfflineRewardslobby", "c", "TimedRewards", "x//1", "UnClaimedChoices", "y"),
 				row("AllTimeTotal", 3, "MonthTotal-DECEMBER-2026", 1, "Points", 1, "OfflineRewards", "", "OfflineRewardslobby",
-						"d", "OfflineVotes", "First", "TimedRewards", "z//2")));
+						"d", "TimedRewards", "z//2")));
 		assertEquals(Map.of("AllTimeTotal", 5, "MonthTotal-DECEMBER-2026", 3, "Points", 7, "OfflineRewards", "a%line%b",
-				"OfflineRewardslobby", "c%line%d", "OfflineVotes", "First%line%First", "TimedRewards", "x//1%line%z//2",
+				"OfflineRewardslobby", "c%line%d", "TimedRewards", "x//1%line%z//2",
 				"UnClaimedChoices", "y"), merged);
+	}
+
+	@Test
+	void theBalanceOfEveryServerIsAddedAndTakenOut() {
+		HashMap<String, DataValue> merged = OfflineUuidMerge.merge(List.of(
+				row("lobby_Points", 100, "survival_Points", 5, "Points", 1, "AllTimeTotal", 1),
+				row("LastVotes", "First//400", "lobby_Points", 0, "survival_Points", 7, "AllTimeTotal", 1)));
+		assertEquals(Map.of("lobby_Points", 100, "survival_Points", 12, "Points", 1), OfflineUuidMerge.takePoints(merged));
+		assertEquals(java.util.Set.of("LastVotes", "AllTimeTotal"), merged.keySet());
 	}
 
 	@Test
 	void theHigherStreakStaysAndTheRowWithTheLatestVoteDecidesTheRest() {
 		Map<String, Object> merged = merged(List.of(
 				row("LastVotes", "First//100%line%Later//300", "DayVoteStreak", 5, "BestDayVoteStreak", 9,
-						"DayVoteStreakLastUpdate", "300", "ChoicePreference", "old", "VoteMilestoneLimits", "a|1;b|2"),
+						"DayVoteStreakLastUpdate", "300", "ChoicePreference", "old", "VoteMilestoneLimits", "a|9;b\\;c|2"),
 				row("LastVotes", "First//400", "DayVoteStreak", 1, "BestDayVoteStreak", 1, "DayVoteStreakLastUpdate", "400",
 						"ChoicePreference", "new", "VoteMilestoneLimits", "a|4")));
 		assertEquals(Map.of("LastVotes", "First//400%line%Later//300", "DayVoteStreak", 5, "BestDayVoteStreak", 9,
-				"DayVoteStreakLastUpdate", "400", "ChoicePreference", "new", "VoteMilestoneLimits", "a|1;b|2;a|4"), merged);
+				"DayVoteStreakLastUpdate", "400", "ChoicePreference", "new", "VoteMilestoneLimits", "a|9;b\\;c|2"), merged);
 	}
 
 	@Test
@@ -77,8 +84,8 @@ class OfflineUuidMergeTest {
 	}
 
 	@Test
-	void theStateOfAFinishedRewardBatchIsNotMovedToAnotherRow() {
-		Map<String, Object> merged = merged(List.of(row("OfflineVoteJournal", "{}", "OfflineVotesRewardPending", "")));
-		assertFalse(merged.containsKey("OfflineVoteJournal") || merged.containsKey("OfflineVotesRewardPending"));
+	void theVoteQueueAndItsBatchStateAreNotWrittenAsPlainValues() {
+		assertEquals(Map.of("AllTimeTotal", 1), merged(
+				List.of(row("OfflineVotes", "First", "OfflineVoteJournal", "{}", "OfflineVotesRewardPending", "", "AllTimeTotal", 1))));
 	}
 }

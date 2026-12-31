@@ -2,7 +2,6 @@ package com.bencodez.votingplugin.commands;
 
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -2869,6 +2868,7 @@ public class CommandLoader {
 
 						// Merge ALL rows in this group into canonical (including canonical if present)
 						List<Map<String, DataValue>> rows = new ArrayList<>();
+						List<String> movedVotes = new ArrayList<>();
 						boolean rewardsUnfinished = false;
 						for (String u : uuids) {
 							VotingPluginUser fromUser = plugin.getVotingPluginUserManager()
@@ -2877,6 +2877,9 @@ public class CommandLoader {
 							rewardsUnfinished |= fromUser.isOfflineVoteRewardReplayActive()
 									|| !fromUser.getPendingOfflineVoteRewardBatch().isEmpty();
 							rows.add(fromUser.getData().getValues());
+							if (!u.equalsIgnoreCase(canonicalUuid)) {
+								movedVotes.addAll(fromUser.getOfflineVotes());
+							}
 						}
 						if (rewardsUnfinished) {
 							sendMessage(sender, "&cSkipped &f" + normName
@@ -2886,18 +2889,15 @@ public class CommandLoader {
 
 						// Write merged values into canonical
 						HashMap<String, DataValue> merged = OfflineUuidMerge.merge(rows);
-						DataValue points = merged.remove(OfflineUuidMerge.POINTS);
-						DataValue offlineVotes = merged.remove(OfflineUuidMerge.OFFLINE_VOTES);
+						Map<String, Integer> points = OfflineUuidMerge.takePoints(merged);
 						canonicalUser.getData().setValues(merged);
 						VotingPluginUser votingUser = new VotingPluginUser(plugin, canonicalUser);
 						// Point writes must use VotingPlugin's shared-storage mutator so this
 						// repair cannot enqueue an absolute cached write that later overwrites
 						// an atomic update from another server.
-						votingUser.setPoints(points == null ? 0 : OfflineUuidMerge.wholeNumber(points));
-						if (offlineVotes != null) {
-							votingUser.setOfflineVotes(new ArrayList<>(
-									Arrays.asList(offlineVotes.getString().split("%line%"))));
-						}
+						points.forEach(votingUser::setPoints);
+						// Added to the stored queue, so a vote that another server queues meanwhile stays.
+						movedVotes.forEach(votingUser::addOfflineVote);
 
 						// Normalize stored PlayerName (your choice):
 						// - If you want to preserve "nice" casing, you could pick a representative name

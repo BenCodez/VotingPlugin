@@ -1,7 +1,6 @@
 package com.bencodez.votingplugin.user;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -22,22 +21,21 @@ import com.bencodez.simpleapi.sql.data.DataValueString;
  * one has no value.
  */
 public final class OfflineUuidMerge {
-	/** Points and OfflineVotes have their own writers, see the command. */
-	public static final String POINTS = "Points";
-	public static final String OFFLINE_VOTES = "OfflineVotes";
-
 	private static final String LINE = "%line%";
 	private static final String LAST_VOTES = "LastVotes";
 	private static final String MILESTONE_LIMITS = "VoteMilestoneLimits";
-	/** Identity, and the state of a finished reward batch, which belongs to its own row. */
-	private static final Set<String> NOT_COPIED = lower("uuid", "PlayerName", "OfflineVotesRewardPending",
-			OfflineVoteJournal.KEY);
-	private static final Set<String> ADDED = lower("AllTimeTotal", "MonthTotal", "WeeklyTotal", "DailyTotal", POINTS,
+	/**
+	 * Identity, the queue of offline votes, which has its own writer, and the state
+	 * of a finished reward batch, which belongs to its own row.
+	 */
+	private static final Set<String> NOT_COPIED = lower("uuid", "PlayerName", "OfflineVotes",
+			"OfflineVotesRewardPending", OfflineVoteJournal.KEY);
+	private static final Set<String> ADDED = lower("AllTimeTotal", "MonthTotal", "WeeklyTotal", "DailyTotal",
 			"VotePartyVotes", "LastMonthTotal", "LastWeeklyTotal", "LastDailyTotal");
 	private static final Set<String> HIGHEST = lower("DayVoteStreak", "WeekVoteStreak", "MonthVoteStreak",
 			"BestDayVoteStreak", "BestWeekVoteStreak", "BestMonthVoteStreak", "HighestDailyTotal", "HighestWeeklyTotal",
 			"HighestMonthlyTotal", "DayVoteStreakLastUpdate");
-	private static final Set<String> JOINED = lower(OFFLINE_VOTES, "UnClaimedChoices", "TimedRewards");
+	private static final Set<String> JOINED = lower("UnClaimedChoices", "TimedRewards");
 	private static final Set<String> EITHER = lower("NameMCLikeRewardClaimed", "NameMCLikeRewardPending",
 			"TopVoterIgnore");
 
@@ -78,12 +76,31 @@ public final class OfflineUuidMerge {
 		return merged;
 	}
 
+	/**
+	 * Takes the balances out of the merged values, because points have their own writer.
+	 * With PerServerPoints each server has its own column, see {@link VotingPluginUser#getPointsPath()}.
+	 */
+	public static Map<String, Integer> takePoints(Map<String, DataValue> merged) {
+		Map<String, Integer> points = new LinkedHashMap<>();
+		merged.forEach((name, value) -> {
+			if (isPoints(name.toLowerCase(Locale.ROOT))) {
+				points.put(name, wholeNumber(value));
+			}
+		});
+		merged.keySet().removeAll(points.keySet());
+		return points;
+	}
+
+	private static boolean isPoints(String name) {
+		return name.equals("points") || name.endsWith("_points") && !name.startsWith("votestreak");
+	}
+
 	private static DataValue combine(String name, List<DataValue> values) {
 		DataValue latest = values.get(0);
 		if (values.size() == 1) {
 			return latest;
 		}
-		if (ADDED.contains(name) || name.startsWith("monthtotal-")) {
+		if (ADDED.contains(name) || isPoints(name) || name.startsWith("monthtotal-")) {
 			long sum = 0;
 			for (DataValue value : values) {
 				sum += number(value);
@@ -113,12 +130,30 @@ public final class OfflineUuidMerge {
 			return new DataValueString(lastVotes(values));
 		}
 		if (name.equalsIgnoreCase(MILESTONE_LIMITS)) {
-			// The reader keeps the last entry of an ID, so the latest row comes last.
-			List<DataValue> oldestFirst = new ArrayList<>(values);
-			Collections.reverse(oldestFirst);
-			return new DataValueString(join(";", oldestFirst));
+			return new DataValueString(milestoneLimits(values));
 		}
 		return latest;
+	}
+
+	/** The latest time of each milestone, "id|time;id|time". IDs stay escaped as they were stored. */
+	private static String milestoneLimits(List<DataValue> values) {
+		Map<String, Long> latest = new LinkedHashMap<>();
+		for (DataValue value : values) {
+			for (String entry : text(value).split("(?<!\\\\);")) {
+				int end = entry.lastIndexOf('|');
+				if (end <= 0) {
+					continue;
+				}
+				try {
+					latest.merge(entry.substring(0, end), Long.parseLong(entry.substring(end + 1)), Math::max);
+				} catch (NumberFormatException damaged) {
+					// The plugin cannot read such an entry either.
+				}
+			}
+		}
+		List<String> entries = new ArrayList<>();
+		latest.forEach((id, time) -> entries.add(id + "|" + time));
+		return String.join(";", entries);
 	}
 
 	/** The newest vote of each site. */
@@ -193,7 +228,7 @@ public final class OfflineUuidMerge {
 	}
 
 	/** The number of a stored value, whichever type its column has. */
-	public static int wholeNumber(DataValue value) {
+	private static int wholeNumber(DataValue value) {
 		return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, number(value)));
 	}
 

@@ -2893,13 +2893,23 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param value the number of points
 	 */
 	public void setPoints(int value) {
+		setPoints(getPointsPath(), value);
+	}
+
+	/**
+	 * Sets the points of one column, for a repair that also has to write the
+	 * balances of other servers with PerServerPoints.
+	 * @param pointsColumn the column, see {@link #getPointsPath()}
+	 * @param value the number of points
+	 */
+	public void setPoints(String pointsColumn, int value) {
 		SharedMysqlPointMutator sharedPoints = new SharedMysqlPointMutator(plugin);
 		if (sharedPoints.usesMysqlPointMutations()) {
-			if (!sharedPoints.set(this, value, deferMysqlPointMutation())) {
+			if (!sharedPoints.set(this, value, deferMysqlPointMutation(), pointsColumn)) {
 				throw new IllegalStateException("Point mutation storage worker is unavailable");
 			}
 		} else {
-			getUserData().setInt(getPointsPath(), value, false);
+			getUserData().setInt(pointsColumn, value, false);
 		}
 	}
 

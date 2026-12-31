@@ -357,7 +357,10 @@ final class SharedMysqlPointMutator {
 	}
 
 	boolean set(VotingPluginUser user, int value, boolean async) {
-		String pointsColumn = user.getPointsPath();
+		return set(user, value, async, user.getPointsPath());
+	}
+
+	boolean set(VotingPluginUser user, int value, boolean async, String pointsColumn) {
 		var placeholders = plugin.getPlaceholders();
 		Consumer<Boolean> admission = placeholders == null ? null
 				: placeholders.sharedPointAdmissionCompletion(UUID.fromString(user.getUUID()));
