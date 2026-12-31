@@ -161,6 +161,81 @@ class ProxyPlayerRenameTest {
 		assertEquals(".NewTag", nameSentFor(".NewTag"));
 	}
 
+	@Test
+	void aVoteWaitingForThePlayerIsHeldUntilTheNameIsConfirmed() {
+		ScheduledExecutorService scheduler = dedicated();
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		OfflineBungeeVote vote = queueForPlayer(".OldTag");
+		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		assertFalse(vote.isRewardDelivered());
+
+		when(database.getUUID(".NewTag")).thenReturn(BEDROCK.toString());
+		runScheduled(scheduler);
+		assertTrue(vote.isRewardDelivered());
+		assertEquals(".NewTag", proxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_PLAYER));
+	}
+
+	@Test
+	void aHeldVoteIsStillDeliveredWhenTheNameIsNeverConfirmed() {
+		ScheduledExecutorService scheduler = dedicated();
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		OfflineBungeeVote vote = queueForPlayer(".OldTag");
+		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		runScheduled(scheduler);
+		runScheduled(scheduler);
+		assertFalse(vote.isRewardDelivered());
+		runScheduled(scheduler);
+		assertTrue(vote.isRewardDelivered());
+		assertEquals(".OldTag", proxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_PLAYER));
+	}
+
+	@Test
+	void aVoteIsNotHeldWithoutADatabaseToConfirmTheName() {
+		ScheduledExecutorService scheduler = dedicated();
+		doReturn(null).when(proxy).getProxyMySQL();
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		OfflineBungeeVote vote = queueForPlayer(".OldTag");
+		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		assertTrue(vote.isRewardDelivered());
+		verify(scheduler, never()).schedule(any(Runnable.class), eq(5L), eq(TimeUnit.SECONDS));
+	}
+
+	@Test
+	void aReplacedProxyRuntimeLeavesQueuedVotesForTheNewOne() throws Exception {
+		ScheduledExecutorService scheduler = dedicated();
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		OfflineBungeeVote vote = queueForPlayer(".OldTag");
+		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		var replaced = VotingPluginProxy.class.getDeclaredField("runtimeReplacementPrepared");
+		replaced.setAccessible(true);
+		replaced.setBoolean(proxy, true);
+		clearInvocations(proxy);
+
+		when(database.getUUID(".NewTag")).thenReturn(BEDROCK.toString());
+		runScheduled(scheduler);
+		assertFalse(vote.isRewardDelivered());
+		verify(proxy, never()).checkCachedVotes(anyString());
+		verify(proxy, never()).checkOnlineVotes(anyString(), anyString(), anyString());
+	}
+
+	@Test
+	void aLateVoteDoesNotBringBackANameReplacedByASession() {
+		online(".NewTag");
+		join(".NewTag", BEDROCK);
+		online("");
+		when(database.getUUID(".OldTag")).thenReturn(BEDROCK.toString());
+		assertEquals(".NewTag", nameSentFor(".OldTag"));
+		assertEquals(".NewTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
+	}
+
+	private OfflineBungeeVote queueForPlayer(String name) {
+		OfflineBungeeVote vote = new OfflineBungeeVote(UUID.randomUUID(), name, BEDROCK.toString(), "Service", 100L,
+				true, "totals");
+		when(votes.hasOnlineVotes(BEDROCK.toString())).thenReturn(true);
+		when(votes.getOnlineVotes(BEDROCK.toString())).thenReturn(new ArrayList<>(List.of(vote)));
+		return vote;
+	}
+
 	private ScheduledExecutorService dedicated() {
 		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
 		doReturn(scheduler).when(proxy).getScheduler();
