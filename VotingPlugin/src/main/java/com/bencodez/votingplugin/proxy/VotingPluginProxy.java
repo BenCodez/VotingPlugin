@@ -3691,7 +3691,7 @@ public abstract class VotingPluginProxy {
 		}
 
 		if (getConfig().getOnlineMode()) {
-			rememberPlayerName(uuid, playerName, serverName);
+			rememberPlayerName(uuid, playerName);
 			addNonVotedPlayer(uuid, playerName);
 		}
 		if (isPlayerOnlineForVoteRouting(playerName)) {
@@ -3710,7 +3710,7 @@ public abstract class VotingPluginProxy {
 	}
 
 	/** Uses the name from this proxy's own session, or one the shared database confirms. */
-	private void rememberPlayerName(String uuid, String reported, String server) {
+	private void rememberPlayerName(String uuid, String reported) {
 		if (uuidPlayerNameCache == null || uuid == null) return;
 		UUID id;
 		try {
@@ -3731,7 +3731,7 @@ public abstract class VotingPluginProxy {
 			return;
 		}
 		if (known != null) unconfirmedNames.put(id, reported);
-		if (!confirmReportedName(id, reported)) scheduleNameConfirmation(id, reported, server, 3);
+		if (!confirmReportedName(id, reported)) scheduleNameConfirmation(id, reported, 3);
 	}
 
 	private boolean confirmReportedName(UUID id, String reported) {
@@ -3743,7 +3743,7 @@ public abstract class VotingPluginProxy {
 	}
 
 	/** The backend saves a new name a few seconds after it reports the login. */
-	private void scheduleNameConfirmation(UUID id, String reported, String server, int attempts) {
+	private void scheduleNameConfirmation(UUID id, String reported, int attempts) {
 		ScheduledExecutorService scheduler = getScheduler();
 		if (scheduler == null || attempts <= 0) return;
 		try {
@@ -3752,10 +3752,14 @@ public abstract class VotingPluginProxy {
 					String latest = unconfirmedNames.get(id);
 					if (latest != null && !latest.equals(reported)) return;
 					if (!confirmReportedName(id, reported)) {
-						scheduleNameConfirmation(id, reported, server, attempts - 1);
+						scheduleNameConfirmation(id, reported, attempts - 1);
 					} else if (isPlayerOnlineForVoteRouting(reported)) {
-						checkCachedVotes(server);
-						checkOnlineVotes(reported, id.toString(), server);
+						// The player may have changed servers since the login.
+						String server = getCurrentPlayerServerForVoteRouting(reported);
+						if (server != null) {
+							checkCachedVotes(server);
+							checkOnlineVotes(reported, id.toString(), server);
+						}
 					}
 				} catch (RuntimeException failure) {
 					warn("Could not check a changed player name: " + failure);
@@ -6643,6 +6647,24 @@ public abstract class VotingPluginProxy {
 		return QueuedVoteResult.RETRY;
 	}
 
+	/** Local admission evidence covers the name, so valid evidence is issued again for the new one. */
+	private JsonEnvelope withPlayerName(JsonEnvelope envelope, String playerName) {
+		var vote = VotingPluginWire.readVote(envelope);
+		if (playerName == null || playerName.equals(vote.player)) return envelope;
+		Map<String, String> fields = new HashMap<>(envelope.getFields());
+		VoteTotalsSnapshot totals = VoteTotalsSnapshot.parseStorage(vote.totals);
+		// Evidence that does not match the queued vote stays as it is and is refused when signing.
+		if (hasLocalOriginProof(vote.voteId, vote.player, vote.uuid, vote.service, vote.time, vote.realVote,
+				vote.wasOnlineKnown, vote.wasOnline, vote.delayValidationKnown, vote.delayValidated, totals)) {
+			stampLocalOriginTotals(vote.voteId, playerName, vote.uuid, vote.service, vote.time, vote.realVote,
+					vote.wasOnlineKnown, vote.wasOnline, vote.delayValidationKnown, vote.delayValidated, totals, true);
+			String occurrence = vote.totals.substring(VoteOccurrenceMetadata.stripCanonicalSuffix(vote.totals).length());
+			fields.put(VotingPluginWire.K_TOTALS, totals.toStorageString() + occurrence);
+		}
+		fields.put(VotingPluginWire.K_PLAYER, playerName);
+		return new JsonEnvelope(envelope.getSubChannel(), envelope.getSchema(), fields);
+	}
+
 	private JsonEnvelope cachedVoteEnvelope(OfflineBungeeVote vote, boolean online, boolean broadcast,
 			int num, int numberOfVotes) {
 		// Older cache rows may have been timestamped by an intermediate receiver.
@@ -6652,7 +6674,7 @@ public abstract class VotingPluginProxy {
 			num = vote.getCachedBatchNumber();
 			numberOfVotes = vote.getCachedBatchSize();
 		}
-		String playerName = currentPlayerName(vote);
+		String playerName = vote.getPlayerName();
 		JsonEnvelope envelope;
 		if (vote.isDelayValidationKnown()) {
 			envelope = online
@@ -6671,6 +6693,7 @@ public abstract class VotingPluginProxy {
 							resolveCachedWasOnline(vote), vote.isRealVote(), payload, vote.getVoteId(),
 							getConfig().getBungeeManageTotals(), broadcast, num, numberOfVotes);
 		}
+		envelope = withPlayerName(envelope, currentPlayerName(vote));
 		// A cache entry is only known to have passed the proxy's delay gate when
 		// that decision was persisted with it. Unknown legacy entries must still
 		// be checked by the receiving backend.

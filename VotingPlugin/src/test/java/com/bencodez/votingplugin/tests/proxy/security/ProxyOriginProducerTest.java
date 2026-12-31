@@ -256,6 +256,37 @@ class ProxyOriginProducerTest {
         assertFalse(recovered.isRewardDelivered(), "a low-level publisher cannot retire the cache owner");
     }
 
+    @Test void aRenamedPlayersQueuedVoteIsSignedUnderTheirCurrentName() throws Exception {
+        when(proxy.getConfig().getOnlineMode()).thenReturn(true);
+        var sql = mock(MySqlMessenger.class); set("proxyMysqlMessenger", sql); proxy.setMethod(BungeeMethod.MYSQL);
+        var vote = VotingPluginWire.readVote(localVote("OldName"));
+        proxy.getUuidPlayerNameCache().put(java.util.UUID.fromString(vote.uuid), "NewName");
+        var admitted = new OfflineBungeeVote(vote.voteId, vote.player, vote.uuid, vote.service, vote.time,
+                vote.realVote, vote.totals, false);
+        admitted.setWasOnline(vote.wasOnline);
+        // The name change must not give authority to a row whose own evidence does not match.
+        var altered = new OfflineBungeeVote(vote.voteId, vote.player, vote.uuid, "other-site", vote.time,
+                vote.realVote, vote.totals, false);
+        altered.setWasOnline(vote.wasOnline);
+        for (boolean online : List.of(false, true)) for (var row : List.of(admitted, altered)) {
+            var replay = (JsonEnvelope) ReflectiveAccess.call(VotingPluginProxy.class.getName(), proxy,
+                    "cachedVoteEnvelope", new String[] {"OfflineBungeeVote", "boolean", "boolean", "int", "int"},
+                    new Object[] {row, online, false, 1, 1});
+            assertEquals("NewName", VotingPluginWire.readVote(replay).player);
+            assertEquals(row == admitted,
+                    VotingPluginProxyAccess.sendProxyBroadcastEnvelopeNow(proxy, "backend-test", roundTrip(replay)));
+        }
+        var sent = ArgumentCaptor.forClass(JsonEnvelope.class);
+        verify(sql, times(2)).sendToBackend(eq("backend-test"), sent.capture());
+        for (var envelope : sent.getAllValues()) {
+            var verified = verifier.verify(envelope, ProxyOriginEnvelopeSignature.Domain.MYSQL, "proxy-test", "backend-test");
+            assertNotNull(verified);
+            assertEquals("NewName", VotingPluginWire.readVote(verified).player);
+        }
+        assertEquals("OldName", admitted.getPlayerName());
+        assertEquals(vote.totals, admitted.getText(), "the stored vote keeps its original evidence");
+    }
+
     private com.bencodez.votingplugin.proxy.cache.VoteCacheHandler durableCache() {
         var platform = mock(com.bencodez.votingplugin.proxy.bungee.VotingPluginBungee.class);
         when(platform.getDataFolder()).thenReturn(directory.toFile());

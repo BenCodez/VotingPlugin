@@ -133,6 +133,23 @@ class ProxyPlayerRenameTest {
 	}
 
 	@Test
+	void aPlayerWhoMovedBeforeTheNameCheckGetsVotesOnTheirCurrentServer() {
+		ScheduledExecutorService scheduler = dedicated();
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		proxy.getBackendPlayerPresenceTracker().playerOnline(".NewTag", BEDROCK.toString(), "Server2",
+				UUID.randomUUID(), System.currentTimeMillis() + 1);
+		clearInvocations(proxy);
+
+		when(database.getUUID(".NewTag")).thenReturn(BEDROCK.toString());
+		runScheduled(scheduler);
+		verify(proxy).checkCachedVotes("Server2");
+		verify(proxy).checkOnlineVotes(".NewTag", BEDROCK.toString(), "Server2");
+		verify(proxy, never()).checkCachedVotes("Server1");
+		verify(proxy, never()).checkOnlineVotes(anyString(), anyString(), eq("Server1"));
+	}
+
+	@Test
 	void aDedicatedProxyIgnoresANameTheDatabaseNeverConfirms() {
 		ScheduledExecutorService scheduler = dedicated();
 		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
