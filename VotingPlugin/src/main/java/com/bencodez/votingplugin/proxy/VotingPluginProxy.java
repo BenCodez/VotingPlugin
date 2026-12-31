@@ -336,8 +336,8 @@ public abstract class VotingPluginProxy {
 	private ConcurrentHashMap<UUID, String> uuidPlayerNameCache = new ConcurrentHashMap<>();
 	/** Known players whose reported new name is not in the shared database yet. */
 	private final ConcurrentHashMap<UUID, String> unconfirmedNames = new ConcurrentHashMap<>();
-	/** Names seen in this proxy's own sessions. The database can still hold an older one. */
-	private final ConcurrentHashMap<UUID, String> sessionNames = new ConcurrentHashMap<>();
+	/** Names a player dropped, seen by a join on this proxy. The database can still hold one of them. */
+	private final ConcurrentHashMap<UUID, Set<String>> replacedNames = new ConcurrentHashMap<>();
 
 	@Getter
 	@Setter
@@ -3729,8 +3729,12 @@ public abstract class VotingPluginProxy {
 		if (!isDedicatedVotingProxyEnabled()) {
 			String name = getProperName(uuid, null);
 			if (name != null && !name.isEmpty()) {
-				sessionNames.put(id, name);
-				uuidPlayerNameCache.put(id, name);
+				String previous = uuidPlayerNameCache.put(id, name);
+				if (previous != null && !previous.equalsIgnoreCase(name)) {
+					Set<String> replaced = replacedNames.computeIfAbsent(id, key -> ConcurrentHashMap.newKeySet());
+					replaced.add(previous.toLowerCase(Locale.ROOT));
+					replaced.remove(name.toLowerCase(Locale.ROOT));
+				}
 			}
 			return false;
 		}
@@ -3806,10 +3810,12 @@ public abstract class VotingPluginProxy {
 		String known = uuidPlayerNameCache.get(id);
 		if (known == null || known.isEmpty() || known.equalsIgnoreCase(player)) return player;
 		// This player joined here with this name, even if the database is not updated yet.
-		if (isPlayerOnlineForVoteRouting(known) || known.equals(sessionNames.get(id))) return known;
+		if (isPlayerOnlineForVoteRouting(known)
+				|| replacedNames.getOrDefault(id, Set.of()).contains(player.toLowerCase(Locale.ROOT))) return known;
 		// The database is newer when a backend stored a name this proxy has not seen.
 		String stored = getProxyMySQL() == null ? null : getProxyMySQL().getUUID(player);
 		if (uuid.equalsIgnoreCase(stored)) {
+			replacedNames.remove(id);
 			uuidPlayerNameCache.put(id, player);
 			return player;
 		}

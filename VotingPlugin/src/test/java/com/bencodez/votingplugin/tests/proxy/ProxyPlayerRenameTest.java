@@ -13,6 +13,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -219,10 +220,34 @@ class ProxyPlayerRenameTest {
 	}
 
 	@Test
-	void aLateVoteDoesNotBringBackANameReplacedByASession() {
+	void aNewerNameFromAnotherProxyReplacesOneSeenInASession() {
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
 		online(".NewTag");
 		join(".NewTag", BEDROCK);
-		online("");
+		leave(BEDROCK);
+		when(database.getUUID(".NewestTag")).thenReturn(BEDROCK.toString());
+		assertEquals(".NewestTag", nameSentFor(".NewestTag"));
+		assertEquals(".NewestTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
+	}
+
+	@Test
+	void aPlayerCanTakeAnEarlierNameBack() {
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		online(".NewTag");
+		join(".NewTag", BEDROCK);
+		online(".OldTag");
+		join(".OldTag", BEDROCK);
+		leave(BEDROCK);
+		assertEquals(".OldTag", nameSentFor(".NewTag"));
+		assertEquals(".OldTag", nameSentFor(".OldTag"));
+	}
+
+	@Test
+	void aLateVoteDoesNotBringBackANameReplacedByASession() {
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		online(".NewTag");
+		join(".NewTag", BEDROCK);
+		leave(BEDROCK);
 		when(database.getUUID(".OldTag")).thenReturn(BEDROCK.toString());
 		assertEquals(".NewTag", nameSentFor(".OldTag"));
 		assertEquals(".NewTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
@@ -257,6 +282,12 @@ class ProxyPlayerRenameTest {
 	private void join(String name, UUID uuid) {
 		doReturn(name).when(proxy).getProperName(eq(uuid.toString()), any());
 		proxy.login(name, uuid.toString(), "Server1");
+	}
+
+	/** Without a session, the proxy has no name of its own for the player. */
+	private void leave(UUID uuid) {
+		online("");
+		doAnswer(call -> call.getArgument(1)).when(proxy).getProperName(eq(uuid.toString()), any());
 	}
 
 	private String nameSentFor(String voteName) {
