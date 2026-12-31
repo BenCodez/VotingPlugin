@@ -61,10 +61,11 @@ class ChangeBedrockPrefixCommandTest {
 	void runsOnTheStorageWorkerAndReportsTheResult() {
 		assertArrayEquals(new String[] { "ChangeBedrockPrefix", "(Text)", "(Text)" }, command.getArgs());
 		try (var change = mockStatic(BedrockPrefixChange.class)) {
+			change.when(() -> BedrockPrefixChange.canChange("_", ".")).thenReturn(true);
 			change.when(() -> BedrockPrefixChange.apply(plugin, "_", "."))
 					.thenReturn(new BedrockPrefixChange.Result(3, List.of("_Taken")));
 			command.execute(console, new String[] { "ChangeBedrockPrefix", "_", "." });
-			change.verifyNoInteractions();
+			change.verify(() -> BedrockPrefixChange.apply(any(), any(), any()), never());
 			verify(console, never()).sendMessage(any(String.class));
 
 			worker.get().run();
@@ -76,9 +77,9 @@ class ChangeBedrockPrefixCommandTest {
 	}
 
 	@Test
-	void identicalPrefixesDoNothing() {
-		command.execute(console, new String[] { "ChangeBedrockPrefix", ".", "." });
+	void overlappingPrefixesDoNothing() {
+		command.execute(console, new String[] { "ChangeBedrockPrefix", "_", "__" });
 		assertEquals(null, worker.get());
-		verify(console).sendMessage(contains("same"));
+		verify(console).sendMessage(contains("must be different"));
 	}
 }

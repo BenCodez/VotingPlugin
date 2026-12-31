@@ -132,15 +132,27 @@ class BedrockPrefixChangeTest {
 
 	@Test
 	void runningItAgainChangesNothing() {
-		stored.put(BEDROCK_ONE, "_One");
-		assertEquals(1, BedrockPrefixChange.apply(plugin, "_", "__").changed());
-		assertEquals(0, BedrockPrefixChange.apply(plugin, "_", "__").changed());
-		assertEquals("__One", stored.get(BEDROCK_ONE));
+		stored.put(BEDROCK_ONE, "__One");
+		assertEquals(1, BedrockPrefixChange.apply(plugin, "_", ".").changed());
+		assertEquals(0, BedrockPrefixChange.apply(plugin, "_", ".").changed());
+		assertEquals("._One", stored.get(BEDROCK_ONE));
 	}
 
 	@Test
-	void rejectsEmptyOrIdenticalPrefixes() {
-		assertThrows(IllegalArgumentException.class, () -> BedrockPrefixChange.apply(plugin, "", "."));
-		assertThrows(IllegalArgumentException.class, () -> BedrockPrefixChange.apply(plugin, "_", "_"));
+	void changesOnlyTheCaseOfAPrefix() {
+		stored.put(BEDROCK_ONE, "BE_One");
+		BedrockPrefixChange.Result result = BedrockPrefixChange.apply(plugin, "BE_", "be_");
+		assertEquals(1, result.changed());
+		assertEquals(List.of(), result.skipped());
+		assertEquals("be_One", stored.get(BEDROCK_ONE));
+	}
+
+	@Test
+	void rejectsPrefixesThatCannotBeToldApart() {
+		stored.put(BEDROCK_ONE, "___One");
+		for (String[] pair : new String[][] { { "", "." }, { "_", "" }, { "_", "_" }, { "_", "__" }, { "__", "_" } }) {
+			assertThrows(IllegalArgumentException.class, () -> BedrockPrefixChange.apply(plugin, pair[0], pair[1]));
+		}
+		assertEquals("___One", stored.get(BEDROCK_ONE));
 	}
 }

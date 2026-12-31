@@ -30,10 +30,18 @@ public final class BedrockPrefixChange {
 	private BedrockPrefixChange() {
 	}
 
+	/**
+	 * When one prefix starts with the other, a changed name cannot be told apart
+	 * from an unchanged one, so running the change twice would damage names.
+	 */
+	public static boolean canChange(String oldPrefix, String newPrefix) {
+		return !oldPrefix.startsWith(newPrefix) && !newPrefix.startsWith(oldPrefix);
+	}
+
 	/** Reads and writes user storage, so call it from the user-storage worker. */
 	public static Result apply(VotingPluginMain plugin, String oldPrefix, String newPrefix) {
-		if (oldPrefix.isEmpty() || oldPrefix.equals(newPrefix)) {
-			throw new IllegalArgumentException("The old prefix must be set and differ from the new prefix");
+		if (!canChange(oldPrefix, newPrefix)) {
+			throw new IllegalArgumentException("Neither prefix may be empty or start with the other");
 		}
 		Map<UUID, String> matches = new LinkedHashMap<>();
 		Set<String> usedNames = new HashSet<>();
@@ -43,8 +51,7 @@ public final class BedrockPrefixChange {
 				return;
 			}
 			usedNames.add(name.toLowerCase(Locale.ROOT));
-			if (isFloodgate(uuid) && name.startsWith(oldPrefix)
-					&& !(newPrefix.startsWith(oldPrefix) && name.startsWith(newPrefix))) {
+			if (isFloodgate(uuid) && name.startsWith(oldPrefix)) {
 				matches.put(uuid, name);
 			}
 		}, null);
@@ -54,7 +61,8 @@ public final class BedrockPrefixChange {
 		for (Map.Entry<UUID, String> match : matches.entrySet()) {
 			String oldName = match.getValue();
 			String newName = newPrefix + oldName.substring(oldPrefix.length());
-			if (!usedNames.add(newName.toLowerCase(Locale.ROOT))) {
+			// A change of case only collides with the player's own record.
+			if (!newName.equalsIgnoreCase(oldName) && !usedNames.add(newName.toLowerCase(Locale.ROOT))) {
 				skipped.add(oldName);
 				continue;
 			}

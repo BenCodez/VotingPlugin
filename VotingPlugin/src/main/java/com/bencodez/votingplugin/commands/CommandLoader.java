@@ -321,8 +321,9 @@ public class CommandLoader {
 			public void execute(CommandSender sender, String[] args) {
 				String oldPrefix = args[1];
 				String newPrefix = args[2];
-				if (oldPrefix.equals(newPrefix)) {
-					sender.sendMessage(MessageAPI.colorize("&cThe old and new prefix are the same"));
+				if (!BedrockPrefixChange.canChange(oldPrefix, newPrefix)) {
+					sender.sendMessage(MessageAPI.colorize(
+							"&cThe prefixes must be different, and neither can start with the other"));
 					return;
 				}
 				java.util.concurrent.atomic.AtomicReference<BedrockPrefixChange.Result> result =
