@@ -148,6 +148,15 @@ class BedrockPrefixChangeTest {
 	}
 
 	@Test
+	void aCaseChangeStillSkipsANameUsedByAnotherRecord() {
+		stored.put(BEDROCK_ONE, "BE_One");
+		stored.put(JAVA, "be_One");
+		BedrockPrefixChange.Result result = BedrockPrefixChange.apply(plugin, "BE_", "be_");
+		assertEquals(List.of("BE_One"), result.skipped());
+		assertEquals("BE_One", stored.get(BEDROCK_ONE));
+	}
+
+	@Test
 	void rejectsPrefixesThatCannotBeToldApart() {
 		stored.put(BEDROCK_ONE, "___One");
 		for (String[] pair : new String[][] { { "", "." }, { "_", "" }, { "_", "_" }, { "_", "__" }, { "__", "_" } }) {

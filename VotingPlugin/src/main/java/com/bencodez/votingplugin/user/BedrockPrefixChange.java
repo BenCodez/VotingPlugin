@@ -1,12 +1,11 @@
 package com.bencodez.votingplugin.user;
 
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 import com.bencodez.advancedcore.api.player.UuidLookup;
@@ -44,13 +43,13 @@ public final class BedrockPrefixChange {
 			throw new IllegalArgumentException("Neither prefix may be empty or start with the other");
 		}
 		Map<UUID, String> matches = new LinkedHashMap<>();
-		Set<String> usedNames = new HashSet<>();
+		Map<String, Integer> usedNames = new HashMap<>();
 		plugin.getUserManager().forEachUserKeys((uuid, columns) -> {
 			String name = playerName(columns);
 			if (name.isEmpty()) {
 				return;
 			}
-			usedNames.add(name.toLowerCase(Locale.ROOT));
+			usedNames.merge(name.toLowerCase(Locale.ROOT), 1, Integer::sum);
 			if (isFloodgate(uuid) && name.startsWith(oldPrefix)) {
 				matches.put(uuid, name);
 			}
@@ -61,11 +60,14 @@ public final class BedrockPrefixChange {
 		for (Map.Entry<UUID, String> match : matches.entrySet()) {
 			String oldName = match.getValue();
 			String newName = newPrefix + oldName.substring(oldPrefix.length());
-			// A change of case only collides with the player's own record.
-			if (!newName.equalsIgnoreCase(oldName) && !usedNames.add(newName.toLowerCase(Locale.ROOT))) {
+			// When only the case changes, the player's own record has the new name too.
+			int own = newName.equalsIgnoreCase(oldName) ? 1 : 0;
+			String newKey = newName.toLowerCase(Locale.ROOT);
+			if (usedNames.getOrDefault(newKey, 0) > own) {
 				skipped.add(oldName);
 				continue;
 			}
+			if (own == 0) usedNames.merge(newKey, 1, Integer::sum);
 			String uuid = match.getKey().toString();
 			AdvancedCoreUser user = plugin.getUserManager().getUser(match.getKey(), false);
 			user.setPlayerName(newName);
