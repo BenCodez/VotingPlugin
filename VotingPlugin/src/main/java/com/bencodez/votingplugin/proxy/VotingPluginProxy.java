@@ -334,6 +334,8 @@ public abstract class VotingPluginProxy {
 
 	@Getter
 	private ConcurrentHashMap<UUID, String> uuidPlayerNameCache = new ConcurrentHashMap<>();
+	/** Known players whose reported new name is not in the shared database yet. */
+	private final ConcurrentHashMap<UUID, String> unconfirmedNames = new ConcurrentHashMap<>();
 
 	@Getter
 	@Setter
@@ -3689,7 +3691,7 @@ public abstract class VotingPluginProxy {
 		}
 
 		if (getConfig().getOnlineMode()) {
-			rememberPlayerName(uuid, playerName);
+			rememberPlayerName(uuid, playerName, serverName);
 			addNonVotedPlayer(uuid, playerName);
 		}
 		if (isPlayerOnlineForVoteRouting(playerName)) {
@@ -3707,13 +3709,60 @@ public abstract class VotingPluginProxy {
 		}
 	}
 
-	/** Keeps the name a player joined with, which replaces the name they had before. */
-	private void rememberPlayerName(String uuid, String playerName) {
-		if (uuidPlayerNameCache == null || uuid == null || playerName == null || playerName.isEmpty()) return;
+	/** Uses the name from this proxy's own session, or one the shared database confirms. */
+	private void rememberPlayerName(String uuid, String reported, String server) {
+		if (uuidPlayerNameCache == null || uuid == null) return;
+		UUID id;
 		try {
-			uuidPlayerNameCache.put(UUID.fromString(uuid), playerName);
-		} catch (IllegalArgumentException ignored) {
-			// No usable identity to update.
+			id = UUID.fromString(uuid);
+		} catch (IllegalArgumentException invalid) {
+			return;
+		}
+		if (!isDedicatedVotingProxyEnabled()) {
+			String name = getProperName(uuid, null);
+			if (name != null && !name.isEmpty()) uuidPlayerNameCache.put(id, name);
+			return;
+		}
+		// A dedicated proxy has no sessions. A backend's report alone must not rename a player.
+		if (reported == null || reported.isEmpty()) return;
+		String known = uuidPlayerNameCache.get(id);
+		if (reported.equalsIgnoreCase(known)) {
+			unconfirmedNames.remove(id);
+			return;
+		}
+		if (known != null) unconfirmedNames.put(id, reported);
+		if (!confirmReportedName(id, reported)) scheduleNameConfirmation(id, reported, server, 3);
+	}
+
+	private boolean confirmReportedName(UUID id, String reported) {
+		String stored = getProxyMySQL() == null ? null : getProxyMySQL().getUUID(reported);
+		if (!id.toString().equalsIgnoreCase(stored)) return false;
+		uuidPlayerNameCache.put(id, reported);
+		unconfirmedNames.remove(id);
+		return true;
+	}
+
+	/** The backend saves a new name a few seconds after it reports the login. */
+	private void scheduleNameConfirmation(UUID id, String reported, String server, int attempts) {
+		ScheduledExecutorService scheduler = getScheduler();
+		if (scheduler == null || attempts <= 0) return;
+		try {
+			scheduler.schedule(() -> {
+				try {
+					String latest = unconfirmedNames.get(id);
+					if (latest != null && !latest.equals(reported)) return;
+					if (!confirmReportedName(id, reported)) {
+						scheduleNameConfirmation(id, reported, server, attempts - 1);
+					} else if (isPlayerOnlineForVoteRouting(reported)) {
+						checkCachedVotes(server);
+						checkOnlineVotes(reported, id.toString(), server);
+					}
+				} catch (RuntimeException failure) {
+					warn("Could not check a changed player name: " + failure);
+				}
+			}, 5, TimeUnit.SECONDS);
+		} catch (java.util.concurrent.RejectedExecutionException stopping) {
+			debug("Player name check skipped while the proxy is stopping");
 		}
 	}
 
@@ -3729,8 +3778,12 @@ public abstract class VotingPluginProxy {
 		} catch (IllegalArgumentException invalid) {
 			return player;
 		}
+		String unconfirmed = unconfirmedNames.get(id);
+		if (unconfirmed != null && !confirmReportedName(id, unconfirmed)) return player;
 		String known = uuidPlayerNameCache.get(id);
 		if (known == null || known.isEmpty() || known.equalsIgnoreCase(player)) return player;
+		// A player online now joined with this name, even if the database is not updated yet.
+		if (isPlayerOnlineForVoteRouting(known)) return known;
 		// The database is newer when a backend stored a name this proxy has not seen.
 		String stored = getProxyMySQL() == null ? null : getProxyMySQL().getUUID(player);
 		if (uuid.equalsIgnoreCase(stored)) {
@@ -3744,7 +3797,8 @@ public abstract class VotingPluginProxy {
 	private String currentPlayerName(OfflineBungeeVote vote) {
 		if (getConfig().getOnlineMode() && uuidPlayerNameCache != null && vote.getUuid() != null) {
 			try {
-				String name = uuidPlayerNameCache.get(UUID.fromString(vote.getUuid()));
+				UUID id = UUID.fromString(vote.getUuid());
+				String name = unconfirmedNames.containsKey(id) ? null : uuidPlayerNameCache.get(id);
 				if (name != null && !name.isEmpty()) return name;
 			} catch (IllegalArgumentException ignored) {
 				// Older rows can lack a usable UUID.

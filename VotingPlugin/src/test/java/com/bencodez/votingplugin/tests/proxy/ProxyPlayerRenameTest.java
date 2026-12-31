@@ -7,6 +7,12 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -17,9 +23,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ScheduledExecutorService;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import com.bencodez.votingplugin.proxy.BungeeMethod;
 import com.bencodez.votingplugin.proxy.OfflineBungeeVote;
@@ -68,8 +77,8 @@ class ProxyPlayerRenameTest {
 		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
 		proxy.getUuidPlayerNameCache().put(JAVA, "OldName");
 		online("");
-		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
-		proxy.login("NewName", JAVA.toString(), "Server1");
+		join(".NewTag", BEDROCK);
+		join("NewName", JAVA);
 		assertEquals(".NewTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
 		assertEquals("NewName", proxy.getUuidPlayerNameCache().get(JAVA));
 	}
@@ -77,7 +86,7 @@ class ProxyPlayerRenameTest {
 	@Test
 	void aVoteUnderTheOldNameCountsUnderTheNewName() {
 		online("");
-		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		join(".NewTag", BEDROCK);
 		assertEquals(".NewTag", nameSentFor(".OldTag"));
 	}
 
@@ -88,6 +97,74 @@ class ProxyPlayerRenameTest {
 		when(database.getUUID(".NewTag")).thenReturn(BEDROCK.toString());
 		assertEquals(".NewTag", nameSentFor(".NewTag"));
 		assertEquals(".NewTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
+	}
+
+	@Test
+	void anOnlinePlayerKeepsTheirNameWhileTheDatabaseIsBehind() {
+		online(".NewTag");
+		join(".NewTag", BEDROCK);
+		when(database.getUUID(".OldTag")).thenReturn(BEDROCK.toString());
+		nameSentFor(".OldTag");
+		assertEquals(".NewTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
+	}
+
+	@Test
+	void aNameOnlyReportedByABackendIsNotKept() {
+		proxy.getUuidPlayerNameCache().put(JAVA, "Player");
+		online("Other");
+		proxy.login("Other", JAVA.toString(), "Server1");
+		assertEquals("Player", proxy.getUuidPlayerNameCache().get(JAVA));
+	}
+
+	@Test
+	void aDedicatedProxyWaitsForTheDatabaseToConfirmAName() {
+		ScheduledExecutorService scheduler = dedicated();
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		OfflineBungeeVote vote = queue(".OldTag");
+		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		assertEquals(".OldTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
+		assertFalse(vote.isRewardDelivered());
+
+		when(database.getUUID(".NewTag")).thenReturn(BEDROCK.toString());
+		runScheduled(scheduler);
+		assertEquals(".NewTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
+		assertTrue(vote.isRewardDelivered());
+		assertEquals(".NewTag", proxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_PLAYER));
+	}
+
+	@Test
+	void aDedicatedProxyIgnoresANameTheDatabaseNeverConfirms() {
+		ScheduledExecutorService scheduler = dedicated();
+		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
+		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		for (int i = 0; i < 3; i++) runScheduled(scheduler);
+		verify(scheduler, never()).schedule(any(Runnable.class), anyLong(), any());
+		assertEquals(".OldTag", proxy.getUuidPlayerNameCache().get(BEDROCK));
+		assertEquals(".OldTag", nameSentFor(".OldTag"));
+		assertEquals(".NewTag", nameSentFor(".NewTag"));
+	}
+
+	private ScheduledExecutorService dedicated() {
+		ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+		doReturn(scheduler).when(proxy).getScheduler();
+		when(proxy.getConfig().getDedicatedVotingProxy()).thenReturn(true);
+		proxy.getBackendPlayerPresenceTracker().playerOnline(".NewTag", BEDROCK.toString(), "Server1",
+				UUID.randomUUID(), System.currentTimeMillis());
+		return scheduler;
+	}
+
+	/** Runs the name check that is waiting, and clears it so the next one can be found. */
+	private void runScheduled(ScheduledExecutorService scheduler) {
+		ArgumentCaptor<Runnable> check = ArgumentCaptor.forClass(Runnable.class);
+		verify(scheduler).schedule(check.capture(), eq(5L), eq(TimeUnit.SECONDS));
+		clearInvocations(scheduler);
+		check.getValue().run();
+	}
+
+	/** Joins with a real session on this proxy. */
+	private void join(String name, UUID uuid) {
+		doReturn(name).when(proxy).getProperName(eq(uuid.toString()), any());
+		proxy.login(name, uuid.toString(), "Server1");
 	}
 
 	private String nameSentFor(String voteName) {
@@ -104,7 +181,7 @@ class ProxyPlayerRenameTest {
 		proxy.getUuidPlayerNameCache().put(BEDROCK, ".OldTag");
 		OfflineBungeeVote vote = queue(".OldTag");
 		online(".NewTag");
-		proxy.login(".NewTag", BEDROCK.toString(), "Server1");
+		join(".NewTag", BEDROCK);
 		assertTrue(vote.isRewardDelivered());
 		assertEquals(".NewTag", proxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_PLAYER));
 		assertEquals(BEDROCK.toString(), proxy.getLastVoteEnvelope().getFields().get(VotingPluginWire.K_UUID));
