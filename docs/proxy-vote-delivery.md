@@ -61,6 +61,12 @@ it. When the release is redelivered, normal processing creates a fresh
 24-hour tombstone if the previous one expired. During that window, the
 backend treats another vote with the same ID as a duplicate.
 
+The proxy resends a vote until the backend confirms it. If the backend stops
+during such a resend, the vote can already be counted while its callback is still
+marked `.running`. When the receipt journal has an unexpired receipt for that vote,
+startup marks the callback completed. The proxy copy is then acknowledged without
+running the vote again.
+
 A missing or compacted-away receipt leaves the callback fenced. Ordinary
 vote callbacks with uncertain effects also stay fenced. Never delete the
 inbound journal to unblock a queue, since that could repeat rewards.

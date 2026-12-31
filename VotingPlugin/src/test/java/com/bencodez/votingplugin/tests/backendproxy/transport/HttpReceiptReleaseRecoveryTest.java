@@ -96,6 +96,69 @@ class HttpReceiptReleaseRecoveryTest {
 	}
 
 	@Test
+	void countedVoteStoppedWhileBeingResentIsAcknowledgedWithoutRunningAgain() throws Exception {
+		var identity = HttpTlsIdentity.loadOrCreate(root.resolve("proxy"), "localhost");
+		var authority = new HttpEnrollmentAuthority(identity, root.resolve("authority"));
+		var credentials = root.resolve("http");
+		var receiptFile = root.resolve("BackendProcessedVotes.dat");
+		var channels = List.of("Vote", "VoteOnline", "VoteDelayRejected");
+		var counted = new java.util.ArrayList<String>();
+		UUID uncounted = UUID.randomUUID();
+		String unknown = id("vote", "alpha", uncounted, "Vote");
+		var stopped = new CountDownLatch(channels.size() + 1);
+		int port;
+		try (var proxy = new HttpProxyTransportServer(new InetSocketAddress("localhost", 0),
+				identity, authority, root.resolve("outgoing"), ignored -> {})) {
+			proxy.start();
+			port = proxy.port();
+			HttpBackendTransportConnector.enroll(authority.createConnectionCode("alpha",
+					proxy.endpoint("localhost"), Duration.ofMinutes(5)), "alpha", credentials);
+			var receipts = new ProcessedVoteCache(receiptFile);
+			for (String channel : channels) {
+				UUID vote = UUID.randomUUID();
+				assertTrue(receipts.complete(vote));
+				String key = id("vote", "alpha", vote, channel);
+				counted.add(key);
+				assertTrue(proxy.send("alpha", key, JsonEnvelope.builder(channel).put("id", key).build()));
+			}
+			assertTrue(proxy.send("alpha", unknown, JsonEnvelope.builder("Vote").put("id", unknown).build()));
+			// A stopping server cannot schedule the resent vote any more.
+			try (var stopping = new HttpBackendTransportConnector(credentials, message -> {
+				stopped.countDown();
+				throw new IllegalStateException("Could not schedule");
+			})) {
+				stopping.start();
+				assertTrue(stopped.await(10, TimeUnit.SECONDS));
+			}
+		}
+		var journal = credentials.resolve("http-transport-inbound-deliveries");
+		for (String key : counted) assertTrue(Files.exists(journal.resolve(key + ".running")));
+
+		VotingPluginReceiptRecovery.recover(credentials, "Alpha", new ProcessedVoteCache(receiptFile));
+
+		var acknowledged = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+		var acknowledgements = new CountDownLatch(counted.size());
+		var repeated = new java.util.concurrent.atomic.AtomicInteger();
+		var control = new CountDownLatch(1);
+		try (var proxy = new HttpProxyTransportServer(new InetSocketAddress("localhost", port), identity, authority,
+				root.resolve("outgoing"), ignored -> {}, (server, key) -> {
+					if (acknowledged.add(key) && counted.contains(key)) acknowledgements.countDown();
+				}); var restarted = new HttpBackendTransportConnector(credentials, message -> {
+					if ("control".equals(message.getSubChannel())) control.countDown();
+					else repeated.incrementAndGet();
+				})) {
+			proxy.start();
+			restarted.start();
+			assertTrue(acknowledgements.await(12, TimeUnit.SECONDS), "counted votes stay in the proxy queue");
+			assertTrue(proxy.send("alpha", UUID.randomUUID().toString(), JsonEnvelope.builder("control").build()));
+			assertTrue(control.await(12, TimeUnit.SECONDS));
+			assertEquals(0, repeated.get());
+			assertFalse(acknowledged.contains(unknown), "a vote without a receipt has an unknown outcome");
+			assertTrue(Files.exists(journal.resolve(unknown + ".running")));
+		}
+	}
+
+	@Test
 	void interruptedReleasesResumeBeforeAndAfterTombstoneWithoutRepeatingPoints() throws Exception {
 		var plugin = mock(VotingPluginMain.class, RETURNS_DEEP_STUBS);
 		when(plugin.getDataFolder()).thenReturn(root.toFile());
@@ -152,7 +215,9 @@ class HttpReceiptReleaseRecoveryTest {
 		}
 		var journal = credentials.resolve("http-transport-inbound-deliveries");
 		for (UUID vote : ids) assertTrue(Files.exists(journal.resolve(id("release", "alpha", vote, "Vote") + ".running")));
-		var unrelated = List.of(id("vote", "alpha", ids[0], "Vote"),
+		String counted = id("vote", "alpha", ids[0], "Vote");
+		Files.writeString(journal.resolve(counted + ".running"), counted);
+		var unrelated = List.of(id("vote", "alpha", UUID.randomUUID(), "Vote"),
 				id("release", "beta", ids[0], "Vote"), id("release", "alpha", UUID.randomUUID(), "Vote"));
 		for (String key : unrelated) Files.writeString(journal.resolve(key + ".running"), key);
 
@@ -215,6 +280,7 @@ class HttpReceiptReleaseRecoveryTest {
 						result -> assertEquals(OrderedVoteOutcome.COMPLETE, result));
 				verify(user, times(2)).addPoints(3);
 				for (String key : unrelated) assertTrue(Files.exists(journal.resolve(key + ".running")));
+				assertFalse(Files.exists(journal.resolve(counted + ".running")), "its receipt proves the vote was counted");
 			} finally {
 				handler.close();
 			}
