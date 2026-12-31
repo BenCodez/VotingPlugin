@@ -81,6 +81,8 @@
                 <version>3.16.0</version>
                 <configuration>
                     <release>21</release>
+                    <!-- Stack traces keep file names and line numbers. Only debugger variable names are left out. -->
+                    <debuglevel>source,lines</debuglevel>
                     <annotationProcessorPaths>
                         <path>
                             <groupId>org.projectlombok</groupId>
@@ -574,7 +576,7 @@
         <dependency>
             <groupId>com.bencodez</groupId>
             <artifactId>advancedcore</artifactId>
-            <version>3.8.3-SNAPSHOT</version>
+            <version>3.8.4-SNAPSHOT</version>
             <scope>compile</scope>
             <!-- AdvancedCore already embeds its relocated Rhino implementation. -->
             <exclusions>
