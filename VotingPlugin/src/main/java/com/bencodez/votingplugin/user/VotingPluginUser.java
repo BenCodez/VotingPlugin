@@ -1195,6 +1195,26 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	}
 
 	/**
+	 * Stores the name used by a vote. A queued vote, or a proxy that still knows
+	 * the old name, can carry a Bedrock name from before a prefix change. Such a
+	 * name never replaces a stored name that already has the configured prefix.
+	 */
+	public void updateNameFromVote() {
+		String prefix = plugin.getOptions().getBedrockPlayerPrefix();
+		UUID uuid = getJavaUUID();
+		if (prefix != null && !prefix.isEmpty() && uuid != null && uuid.getMostSignificantBits() == 0L) {
+			String storedName = getData().getString("PlayerName", UserDataFetchMode.DEFAULT);
+			String voteName = getPlayerName();
+			if (storedName != null && storedName.startsWith(prefix)
+					&& voteName != null && !voteName.startsWith(prefix)) {
+				setPlayerName(storedName);
+				return;
+			}
+		}
+		updateName(true);
+	}
+
+	/**
 	 * Checks if the user can vote on all sites.
 	 *
 	 * @return true, if the user can vote on all sites

@@ -1,0 +1,88 @@
+package com.bencodez.votingplugin.user;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import com.bencodez.advancedcore.api.player.UuidLookup;
+import com.bencodez.advancedcore.api.user.AdvancedCoreUser;
+import com.bencodez.simpleapi.sql.Column;
+import com.bencodez.votingplugin.VotingPluginMain;
+
+/**
+ * Changes the prefix of stored Bedrock names after the Geyser/Floodgate prefix
+ * was changed. Only the stored name is written.
+ */
+public final class BedrockPrefixChange {
+
+	/**
+	 * @param changed number of names that were changed
+	 * @param skipped old names left alone because another record has the new name
+	 */
+	public record Result(int changed, List<String> skipped) {
+	}
+
+	private BedrockPrefixChange() {
+	}
+
+	/** Reads and writes user storage, so call it from the user-storage worker. */
+	public static Result apply(VotingPluginMain plugin, String oldPrefix, String newPrefix) {
+		if (oldPrefix.isEmpty() || oldPrefix.equals(newPrefix)) {
+			throw new IllegalArgumentException("The old prefix must be set and differ from the new prefix");
+		}
+		Map<UUID, String> matches = new LinkedHashMap<>();
+		Set<String> usedNames = new HashSet<>();
+		plugin.getUserManager().forEachUserKeys((uuid, columns) -> {
+			String name = playerName(columns);
+			if (name.isEmpty()) {
+				return;
+			}
+			usedNames.add(name.toLowerCase(Locale.ROOT));
+			if (isFloodgate(uuid) && name.startsWith(oldPrefix)
+					&& !(newPrefix.startsWith(oldPrefix) && name.startsWith(newPrefix))) {
+				matches.put(uuid, name);
+			}
+		}, null);
+
+		int changed = 0;
+		List<String> skipped = new ArrayList<>();
+		for (Map.Entry<UUID, String> match : matches.entrySet()) {
+			String oldName = match.getValue();
+			String newName = newPrefix + oldName.substring(oldPrefix.length());
+			if (!usedNames.add(newName.toLowerCase(Locale.ROOT))) {
+				skipped.add(oldName);
+				continue;
+			}
+			String uuid = match.getKey().toString();
+			AdvancedCoreUser user = plugin.getUserManager().getUser(match.getKey(), false);
+			user.setPlayerName(newName);
+			user.getData().setString("PlayerName", newName, false);
+			UuidLookup lookup = UuidLookup.getInstance();
+			lookup.invalidate(oldName);
+			lookup.invalidate(uuid);
+			lookup.cacheMapping(uuid, newName);
+			changed++;
+		}
+		return new Result(changed, skipped);
+	}
+
+	/** Floodgate stores the Xbox ID in the lower half and leaves the upper half empty. */
+	private static boolean isFloodgate(UUID uuid) {
+		return uuid.getMostSignificantBits() == 0L && uuid.getLeastSignificantBits() != 0L;
+	}
+
+	private static String playerName(List<Column> columns) {
+		for (Column column : columns) {
+			if ("PlayerName".equalsIgnoreCase(column.getName()) && column.getValue() != null) {
+				String name = column.getValue().getString();
+				return name == null ? "" : name.trim();
+			}
+		}
+		return "";
+	}
+}

@@ -142,7 +142,7 @@ public class PlayerVoteListener implements Listener {
 		@Override public boolean proxyQueueClassificationKnown() { return event.isProxyQueueClassificationKnown(); }
         @Override public boolean proxyDelayValidationKnown() { return event.isProxyDelayValidationKnown(); }
         @Override public void cache(VotingPluginUser user) { user.cache(); }
-        @Override public void updateName(VotingPluginUser user) { user.updateName(true); }
+        @Override public void updateName(VotingPluginUser user) { user.updateNameFromVote(); }
         @Override public void voteParty(VotingPluginUser user, boolean realVote, boolean forceProxyRouting,
                 boolean onlineAtVoteTime) {
             plugin.getVoteParty().vote(user, realVote, forceProxyRouting, onlineAtVoteTime);
