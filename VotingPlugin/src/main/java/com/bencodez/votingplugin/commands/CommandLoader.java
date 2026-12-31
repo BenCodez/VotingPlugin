@@ -2,6 +2,7 @@ package com.bencodez.votingplugin.commands;
 
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -53,6 +54,7 @@ import com.bencodez.simpleapi.updater.Updater;
 import com.bencodez.simpleapi.valuerequest.InputMethod;
 import com.bencodez.simpleapi.valuerequest.StringListener;
 import com.bencodez.simpleapi.valuerequest.ValueRequest;
+import com.bencodez.simpleapi.sql.data.DataValue;
 import com.bencodez.votingplugin.VotingPluginMain;
 import com.bencodez.votingplugin.core.maintenance.MaintenanceConfirmation;
 import com.bencodez.votingplugin.commands.executers.CommandAliases;
@@ -91,6 +93,7 @@ import com.bencodez.votingplugin.specialrewards.votemilestones.VoteMilestonesMan
 import com.bencodez.votingplugin.specialrewards.votestreak.VoteStreakDefinition;
 import com.bencodez.votingplugin.specialrewards.votestreak.VoteStreakType;
 import com.bencodez.votingplugin.topvoter.TopVoter;
+import com.bencodez.votingplugin.user.OfflineUuidMerge;
 import com.bencodez.votingplugin.user.VotingPluginUser;
 import com.bencodez.votingplugin.user.BedrockPrefixChange;
 import com.bencodez.votingplugin.user.OfflineVoteRewardRecoveryService;
@@ -2864,81 +2867,36 @@ public class CommandLoader {
 						canonicalUser.userDataFetechMode(com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
 						canonicalEnsured++;
 
-						// Merge accumulators
-						int allTime = 0, month = 0, week = 0, day = 0, points = 0;
-						Map<String, Long> lastVotes = new HashMap<>();
-
 						// Merge ALL rows in this group into canonical (including canonical if present)
+						List<Map<String, DataValue>> rows = new ArrayList<>();
+						boolean rewardsUnfinished = false;
 						for (String u : uuids) {
-							UUID uid;
-							try {
-								uid = UUID.fromString(u);
-							} catch (Exception e) {
-								continue;
-							}
-
-							AdvancedCoreUser fromUser = plugin.getUserManager().getUser(uid);
-							if (fromUser == null) {
-								continue;
-							}
+							VotingPluginUser fromUser = plugin.getVotingPluginUserManager()
+									.getVotingPluginUser(UUID.fromString(u), false);
 							fromUser.userDataFetechMode(com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-
-							allTime += fromUser.getData().getInt("AllTimeTotal",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							month += fromUser.getData().getInt("MonthTotal",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							week += fromUser.getData().getInt("WeeklyTotal",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							day += fromUser.getData().getInt("DailyTotal",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							points += fromUser.getData().getInt("Points",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-
-							String lv = fromUser.getData().getString("LastVotes",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							if (lv != null && !lv.trim().isEmpty()) {
-								for (String line : lv.split(java.util.regex.Pattern.quote("%line%"))) {
-									String[] parts = line.split(java.util.regex.Pattern.quote("//"));
-									if (parts.length != 2) {
-										continue;
-									}
-									String site = parts[0];
-									long t;
-									try {
-										t = Long.parseLong(parts[1]);
-									} catch (Exception ex) {
-										continue;
-									}
-									lastVotes.merge(site, t, Math::max);
-								}
-							}
+							rewardsUnfinished |= fromUser.isOfflineVoteRewardReplayActive()
+									|| !fromUser.getPendingOfflineVoteRewardBatch().isEmpty();
+							rows.add(fromUser.getData().getValues());
+						}
+						if (rewardsUnfinished) {
+							sendMessage(sender, "&cSkipped &f" + normName
+									+ "&c: offline vote rewards are unfinished, use /av OfflineVoteRecovery first");
+							continue;
 						}
 
 						// Write merged values into canonical
-						canonicalUser.getData().setInt("AllTimeTotal", allTime);
-						canonicalUser.getData().setInt("MonthTotal", month);
-						canonicalUser.getData().setInt("WeeklyTotal", week);
-						canonicalUser.getData().setInt("DailyTotal", day);
+						HashMap<String, DataValue> merged = OfflineUuidMerge.merge(rows);
+						DataValue points = merged.remove(OfflineUuidMerge.POINTS);
+						DataValue offlineVotes = merged.remove(OfflineUuidMerge.OFFLINE_VOTES);
+						canonicalUser.getData().setValues(merged);
+						VotingPluginUser votingUser = new VotingPluginUser(plugin, canonicalUser);
 						// Point writes must use VotingPlugin's shared-storage mutator so this
 						// repair cannot enqueue an absolute cached write that later overwrites
 						// an atomic update from another server.
-						new VotingPluginUser(plugin, canonicalUser).setPoints(points);
-
-						// Rebuild LastVotes string
-						if (!lastVotes.isEmpty()) {
-							StringBuilder sb = new StringBuilder();
-							boolean first = true;
-							for (Map.Entry<String, Long> lv : lastVotes.entrySet()) {
-								if (!first) {
-									sb.append("%line%");
-								}
-								first = false;
-								sb.append(lv.getKey()).append("//").append(lv.getValue());
-							}
-							canonicalUser.getData().setString("LastVotes", sb.toString());
-						} else {
-							// optional: clear if none
-							// canonicalUser.getData().setString("LastVotes", "");
+						votingUser.setPoints(points == null ? 0 : OfflineUuidMerge.wholeNumber(points));
+						if (offlineVotes != null) {
+							votingUser.setOfflineVotes(new ArrayList<>(
+									Arrays.asList(offlineVotes.getString().split("%line%"))));
 						}
 
 						// Normalize stored PlayerName (your choice):

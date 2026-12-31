@@ -1,0 +1,212 @@
+package com.bencodez.votingplugin.user;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+import com.bencodez.simpleapi.sql.data.DataValue;
+import com.bencodez.simpleapi.sql.data.DataValueInt;
+import com.bencodez.simpleapi.sql.data.DataValueString;
+
+/**
+ * Combines the stored rows of one offline-mode player for /av MergeOfflineUUIDs.
+ * The caller deletes the old rows afterwards, so every column that is not named
+ * here is kept from the row with the latest vote, or from another row when that
+ * one has no value.
+ */
+public final class OfflineUuidMerge {
+	/** Points and OfflineVotes have their own writers, see the command. */
+	public static final String POINTS = "Points";
+	public static final String OFFLINE_VOTES = "OfflineVotes";
+
+	private static final String LINE = "%line%";
+	private static final String LAST_VOTES = "LastVotes";
+	private static final String MILESTONE_LIMITS = "VoteMilestoneLimits";
+	/** Identity, and the state of a finished reward batch, which belongs to its own row. */
+	private static final Set<String> NOT_COPIED = lower("uuid", "PlayerName", "OfflineVotesRewardPending",
+			OfflineVoteJournal.KEY);
+	private static final Set<String> ADDED = lower("AllTimeTotal", "MonthTotal", "WeeklyTotal", "DailyTotal", POINTS,
+			"VotePartyVotes", "LastMonthTotal", "LastWeeklyTotal", "LastDailyTotal");
+	private static final Set<String> HIGHEST = lower("DayVoteStreak", "WeekVoteStreak", "MonthVoteStreak",
+			"BestDayVoteStreak", "BestWeekVoteStreak", "BestMonthVoteStreak", "HighestDailyTotal", "HighestWeeklyTotal",
+			"HighestMonthlyTotal", "DayVoteStreakLastUpdate");
+	private static final Set<String> JOINED = lower(OFFLINE_VOTES, "UnClaimedChoices", "TimedRewards");
+	private static final Set<String> EITHER = lower("NameMCLikeRewardClaimed", "NameMCLikeRewardPending",
+			"TopVoterIgnore");
+
+	private OfflineUuidMerge() {
+	}
+
+	/**
+	 * @param rows the stored values of each row, as read from the storage
+	 * @return the values of the one row that remains
+	 */
+	public static HashMap<String, DataValue> merge(List<? extends Map<String, DataValue>> rows) {
+		List<Map<String, DataValue>> ordered = new ArrayList<>(rows);
+		ordered.sort((one, other) -> Long.compare(latestVote(other), latestVote(one)));
+
+		Map<String, String> names = new LinkedHashMap<>();
+		for (Map<String, DataValue> row : ordered) {
+			for (String name : row.keySet()) {
+				names.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
+			}
+		}
+
+		HashMap<String, DataValue> merged = new HashMap<>();
+		for (Map.Entry<String, String> name : names.entrySet()) {
+			if (NOT_COPIED.contains(name.getKey())) {
+				continue;
+			}
+			List<DataValue> values = new ArrayList<>();
+			for (Map<String, DataValue> row : ordered) {
+				DataValue value = value(row, name.getValue());
+				if (!text(value).isEmpty()) {
+					values.add(value);
+				}
+			}
+			if (!values.isEmpty()) {
+				merged.put(name.getValue(), combine(name.getKey(), values));
+			}
+		}
+		return merged;
+	}
+
+	private static DataValue combine(String name, List<DataValue> values) {
+		DataValue latest = values.get(0);
+		if (values.size() == 1) {
+			return latest;
+		}
+		if (ADDED.contains(name) || name.startsWith("monthtotal-")) {
+			long sum = 0;
+			for (DataValue value : values) {
+				sum += number(value);
+			}
+			return like(latest, sum);
+		}
+		if (HIGHEST.contains(name)) {
+			long highest = Long.MIN_VALUE;
+			for (DataValue value : values) {
+				highest = Math.max(highest, number(value));
+			}
+			return like(latest, highest);
+		}
+		// Per-server rewards are in OfflineRewards<server>.
+		if (JOINED.contains(name) || name.startsWith("offlinerewards")) {
+			return new DataValueString(join(LINE, values));
+		}
+		if (EITHER.contains(name)) {
+			for (DataValue value : values) {
+				if (Boolean.parseBoolean(text(value))) {
+					return value;
+				}
+			}
+			return latest;
+		}
+		if (name.equalsIgnoreCase(LAST_VOTES)) {
+			return new DataValueString(lastVotes(values));
+		}
+		if (name.equalsIgnoreCase(MILESTONE_LIMITS)) {
+			// The reader keeps the last entry of an ID, so the latest row comes last.
+			List<DataValue> oldestFirst = new ArrayList<>(values);
+			Collections.reverse(oldestFirst);
+			return new DataValueString(join(";", oldestFirst));
+		}
+		return latest;
+	}
+
+	/** The newest vote of each site. */
+	private static String lastVotes(List<DataValue> values) {
+		Map<String, Long> newest = new LinkedHashMap<>();
+		for (DataValue value : values) {
+			votes(text(value)).forEach((site, time) -> newest.merge(site, time, Math::max));
+		}
+		List<String> lines = new ArrayList<>();
+		newest.forEach((site, time) -> lines.add(site + "//" + time));
+		return String.join(LINE, lines);
+	}
+
+	private static Map<String, Long> votes(String stored) {
+		Map<String, Long> votes = new LinkedHashMap<>();
+		for (String line : stored.split(Pattern.quote(LINE))) {
+			String[] parts = line.split("//");
+			if (parts.length != 2) {
+				continue;
+			}
+			try {
+				votes.merge(parts[0], Long.parseLong(parts[1]), Math::max);
+			} catch (NumberFormatException damaged) {
+				// The plugin cannot read such a line either.
+			}
+		}
+		return votes;
+	}
+
+	private static long latestVote(Map<String, DataValue> row) {
+		return votes(text(value(row, LAST_VOTES))).values().stream().mapToLong(Long::longValue).max().orElse(0);
+	}
+
+	private static DataValue value(Map<String, DataValue> row, String name) {
+		DataValue exact = row.get(name);
+		if (exact != null) {
+			return exact;
+		}
+		for (Map.Entry<String, DataValue> column : row.entrySet()) {
+			if (column.getKey().equalsIgnoreCase(name)) {
+				return column.getValue();
+			}
+		}
+		return null;
+	}
+
+	private static String join(String separator, List<DataValue> values) {
+		List<String> parts = new ArrayList<>();
+		for (DataValue value : values) {
+			parts.add(text(value));
+		}
+		return String.join(separator, parts);
+	}
+
+	private static String text(DataValue value) {
+		if (value == null) {
+			return "";
+		}
+		if (value.isInt()) {
+			return Integer.toString(value.getInt());
+		}
+		String text = value.isBoolean() ? Boolean.toString(value.getBoolean()) : value.getString();
+		return text == null || text.equals("null") ? "" : text;
+	}
+
+	private static long number(DataValue value) {
+		try {
+			return Long.parseLong(text(value).trim());
+		} catch (NumberFormatException damaged) {
+			return 0;
+		}
+	}
+
+	/** The number of a stored value, whichever type its column has. */
+	public static int wholeNumber(DataValue value) {
+		return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, number(value)));
+	}
+
+	private static DataValue like(DataValue sample, long number) {
+		return sample.isInt() ? new DataValueInt((int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, number)))
+				: new DataValueString(Long.toString(number));
+	}
+
+	private static Set<String> lower(String... names) {
+		Set<String> lower = new HashSet<>();
+		for (String name : names) {
+			lower.add(name.toLowerCase(Locale.ROOT));
+		}
+		return Set.copyOf(lower);
+	}
+}
