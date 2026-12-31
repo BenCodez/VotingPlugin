@@ -1342,8 +1342,9 @@ public abstract class VotingPluginProxy {
 								boolean broadcastHere = !cache.isProxyBroadcastHandled() && cache.needsBroadcastOn(server);
 								if (!cache.isProxyBroadcastHandled() && broadcastHere
 										&& getConfig().getProxyBroadcastEnabled()) {
-									boolean playerOnline = isPlayerOnlineForVoteRouting(cache.getPlayerName());
-									String playerServer = playerOnline ? getCurrentPlayerServerForVoteRouting(cache.getPlayerName())
+									String playerName = currentPlayerName(cache);
+									boolean playerOnline = isPlayerOnlineForVoteRouting(playerName);
+									String playerServer = playerOnline ? getCurrentPlayerServerForVoteRouting(playerName)
 											: null;
 
 									Set<String> targets = proxyBroadcastDecider.resolveTargets(playerOnline,
@@ -1398,9 +1399,10 @@ public abstract class VotingPluginProxy {
     }
 
     private boolean isCachedVotePlayerEligible(String server, OfflineBungeeVote vote) {
-        return !getConfig().getWaitForUserOnline()
-                || isPlayerOnlineForVoteRouting(vote.getPlayerName())
-                && server.equals(getCurrentPlayerServerForVoteRouting(vote.getPlayerName()));
+        if (!getConfig().getWaitForUserOnline()) return true;
+        String playerName = currentPlayerName(vote);
+        return isPlayerOnlineForVoteRouting(playerName)
+                && server.equals(getCurrentPlayerServerForVoteRouting(playerName));
     }
 
 	public synchronized void checkOnlineVotes(String player, String uuid, String server) {
@@ -3687,6 +3689,7 @@ public abstract class VotingPluginProxy {
 		}
 
 		if (getConfig().getOnlineMode()) {
+			rememberPlayerName(uuid, playerName);
 			addNonVotedPlayer(uuid, playerName);
 		}
 		if (isPlayerOnlineForVoteRouting(playerName)) {
@@ -3702,6 +3705,52 @@ public abstract class VotingPluginProxy {
 			checkOnlineVotes(playerName, uuid, serverName);
 			multiProxyHandler.login(uuid, playerName);
 		}
+	}
+
+	/** Keeps the name a player joined with, which replaces the name they had before. */
+	private void rememberPlayerName(String uuid, String playerName) {
+		if (uuidPlayerNameCache == null || uuid == null || playerName == null || playerName.isEmpty()) return;
+		try {
+			uuidPlayerNameCache.put(UUID.fromString(uuid), playerName);
+		} catch (IllegalArgumentException ignored) {
+			// No usable identity to update.
+		}
+	}
+
+	/**
+	 * An old name can still resolve through the non-voted cache. Such a vote keeps
+	 * counting for the same UUID, but must not bring the old name back.
+	 */
+	private String replaceOldName(String uuid, String player) {
+		if (!getConfig().getOnlineMode() || uuidPlayerNameCache == null || uuid == null) return player;
+		UUID id;
+		try {
+			id = UUID.fromString(uuid);
+		} catch (IllegalArgumentException invalid) {
+			return player;
+		}
+		String known = uuidPlayerNameCache.get(id);
+		if (known == null || known.isEmpty() || known.equalsIgnoreCase(player)) return player;
+		// The database is newer when a backend stored a name this proxy has not seen.
+		String stored = getProxyMySQL() == null ? null : getProxyMySQL().getUUID(player);
+		if (uuid.equalsIgnoreCase(stored)) {
+			uuidPlayerNameCache.put(id, player);
+			return player;
+		}
+		return known;
+	}
+
+	/** The voter's current name. A queued vote keeps the name it was cast under. */
+	private String currentPlayerName(OfflineBungeeVote vote) {
+		if (getConfig().getOnlineMode() && uuidPlayerNameCache != null && vote.getUuid() != null) {
+			try {
+				String name = uuidPlayerNameCache.get(UUID.fromString(vote.getUuid()));
+				if (name != null && !name.isEmpty()) return name;
+			} catch (IllegalArgumentException ignored) {
+				// Older rows can lack a usable UUID.
+			}
+		}
+		return vote.getPlayerName();
 	}
 
 	private void logInfo(String msg) {
@@ -6549,21 +6598,22 @@ public abstract class VotingPluginProxy {
 			num = vote.getCachedBatchNumber();
 			numberOfVotes = vote.getCachedBatchSize();
 		}
+		String playerName = currentPlayerName(vote);
 		JsonEnvelope envelope;
 		if (vote.isDelayValidationKnown()) {
 			envelope = online
-					? VotingPluginWire.voteOnline(vote.getPlayerName(), vote.getUuid(), vote.getService(), vote.getTime(),
+					? VotingPluginWire.voteOnline(playerName, vote.getUuid(), vote.getService(), vote.getTime(),
 							resolveCachedWasOnline(vote), vote.isRealVote(), payload, vote.getVoteId(),
 							getConfig().getBungeeManageTotals(), broadcast, num, numberOfVotes, vote.isDelayValidated())
-					: VotingPluginWire.vote(vote.getPlayerName(), vote.getUuid(), vote.getService(), vote.getTime(),
+					: VotingPluginWire.vote(playerName, vote.getUuid(), vote.getService(), vote.getTime(),
 							resolveCachedWasOnline(vote), vote.isRealVote(), payload, vote.getVoteId(),
 							getConfig().getBungeeManageTotals(), broadcast, num, numberOfVotes, vote.isDelayValidated());
 		} else {
 			envelope = online
-					? VotingPluginWire.voteOnline(vote.getPlayerName(), vote.getUuid(), vote.getService(), vote.getTime(),
+					? VotingPluginWire.voteOnline(playerName, vote.getUuid(), vote.getService(), vote.getTime(),
 							resolveCachedWasOnline(vote), vote.isRealVote(), payload, vote.getVoteId(),
 							getConfig().getBungeeManageTotals(), broadcast, num, numberOfVotes)
-					: VotingPluginWire.vote(vote.getPlayerName(), vote.getUuid(), vote.getService(), vote.getTime(),
+					: VotingPluginWire.vote(playerName, vote.getUuid(), vote.getService(), vote.getTime(),
 							resolveCachedWasOnline(vote), vote.isRealVote(), payload, vote.getVoteId(),
 							getConfig().getBungeeManageTotals(), broadcast, num, numberOfVotes);
 		}
@@ -7096,7 +7146,7 @@ public abstract class VotingPluginProxy {
 				// ignore
 			}
 
-			player = getProperName(uuid, player);
+			player = getProperName(uuid, replaceOldName(uuid, player));
 
 			// Cache online state/server once. In-memory retries reuse the original sample.
 			final boolean playerOnline = retryState != null
@@ -8270,7 +8320,7 @@ public abstract class VotingPluginProxy {
 	 * emitting a second broadcast while its reward waits for the player.
 	 */
 	private boolean resolveCachedWasOnline(OfflineBungeeVote vote) {
-		return vote.isWasOnlineKnown() ? vote.isWasOnline() : isPlayerOnlineForVoteRouting(vote.getPlayerName());
+		return vote.isWasOnlineKnown() ? vote.isWasOnline() : isPlayerOnlineForVoteRouting(currentPlayerName(vote));
 	}
 
 	protected OfflineBungeeVote createCachedRewardVote(UUID voteId, String player, String uuid, String service, long time,
