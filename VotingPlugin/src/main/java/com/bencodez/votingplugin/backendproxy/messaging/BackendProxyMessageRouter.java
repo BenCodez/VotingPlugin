@@ -585,7 +585,7 @@ public class BackendProxyMessageRouter {
 
 		VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(javaUuid, playerName);
 		user.cache();
-		user.updateName(true);
+		user.updateNameFromVote();
 		if (plugin.getBroadcastHandler() == null || user.isVanished()) {
 			if (user.isVanished()) {
 				plugin.debug("Not broadcasting vote for vanished user: " + user.getPlayerName());
@@ -650,7 +650,7 @@ public class BackendProxyMessageRouter {
 		}
 		VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(javaUuid, rejected.player);
 		user.cache();
-		user.updateName(true);
+		user.updateNameFromVote();
 		if (reliable && user.canVoteSite(voteSite)) {
 			return new WireVoteResult(rejected.voteId, true);
 		}

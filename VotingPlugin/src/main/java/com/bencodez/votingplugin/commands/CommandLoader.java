@@ -92,6 +92,7 @@ import com.bencodez.votingplugin.specialrewards.votestreak.VoteStreakDefinition;
 import com.bencodez.votingplugin.specialrewards.votestreak.VoteStreakType;
 import com.bencodez.votingplugin.topvoter.TopVoter;
 import com.bencodez.votingplugin.user.VotingPluginUser;
+import com.bencodez.votingplugin.user.BedrockPrefixChange;
 import com.bencodez.votingplugin.user.OfflineVoteRewardRecoveryService;
 import com.bencodez.votingplugin.specialrewards.NameMCLikeRewardRecoveryService;
 import com.bencodez.votingplugin.user.PointTransferResult;
@@ -309,6 +310,38 @@ public class CommandLoader {
 				}
 			});
 		}
+	}
+
+	void registerChangeBedrockPrefixCommand(String adminPerm) {
+		plugin.getAdminVoteCommand().add(new CommandHandler(plugin,
+				new String[] { "ChangeBedrockPrefix", "(Text)", "(Text)" },
+				"VotingPlugin.Commands.AdminVote.ChangeBedrockPrefix|" + adminPerm,
+				"Change stored Bedrock names from an old prefix to a new one: /av ChangeBedrockPrefix <old> <new>") {
+			@Override
+			public void execute(CommandSender sender, String[] args) {
+				String oldPrefix = args[1];
+				String newPrefix = args[2];
+				if (!BedrockPrefixChange.canChange(oldPrefix, newPrefix)) {
+					sender.sendMessage(MessageAPI.colorize(
+							"&cThe prefixes must be different, and neither can start with the other"));
+					return;
+				}
+				java.util.concurrent.atomic.AtomicReference<BedrockPrefixChange.Result> result =
+						new java.util.concurrent.atomic.AtomicReference<>();
+				runBulkStorageMutation(sender,
+						() -> result.set(BedrockPrefixChange.apply(plugin, oldPrefix, newPrefix)), () -> {
+							java.util.List<String> skipped = result.get().skipped();
+							sender.sendMessage(MessageAPI.colorize("&aChanged " + result.get().changed()
+									+ " Bedrock names from " + oldPrefix + " to " + newPrefix));
+							if (!skipped.isEmpty()) {
+								sender.sendMessage(MessageAPI.colorize("&eSkipped " + skipped.size()
+										+ " because another record already has the new name: "
+										+ String.join(", ", skipped.subList(0, Math.min(10, skipped.size())))
+										+ (skipped.size() > 10 ? ", ..." : "")));
+							}
+						});
+			}
+		});
 	}
 
 	void runBulkStorageMutation(CommandSender sender, Runnable mutation, Runnable success) {
@@ -1256,6 +1289,7 @@ public class CommandLoader {
 				});
 
 		registerOfflineVoteClearCommands(adminPerm);
+		registerChangeBedrockPrefixCommand(adminPerm);
 
 		plugin.getAdminVoteCommand()
 				.add(new CommandHandler(plugin,
