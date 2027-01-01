@@ -82,6 +82,34 @@ class ManualTotalMilestoneCommandTest {
         }
         framework.remove().run();
     }
+    private void addOneToTotal(int current) {
+        TabCompleteHandler.getInstance().addTabCompleteOption("(number)", new ArrayList<>());
+        var top = com.bencodez.votingplugin.topvoter.TopVoter.AllTime;
+        when(user.getTotal(top)).thenReturn(current);
+        var add = plugin.getAdminVoteCommand().stream()
+                .filter(h -> java.util.Arrays.equals(h.getArgs(),
+                        new String[] {"User", "(player)", "AddTotal", "AllTime", "(number)"}))
+                .findFirst().orElseThrow();
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getOnlinePlayers).thenReturn(List.of());
+            assertTrue(add.runCommand(sender, new String[] {"User", "Example", "AddTotal", "AllTime", "1"}));
+            framework.remove().run();
+        }
+    }
+
+    @Test void addingBeyondMaximumDoesNotWriteOrReportSuccess() {
+        addOneToTotal(Integer.MAX_VALUE);
+        verify(user, never()).setTotal(any(), anyInt());
+        verify(sender, never()).sendMessage(contains("Added"));
+        verify(sender).sendMessage(contains("out of range"));
+    }
+
+    @Test void addingUpToMaximumStillWorks() {
+        addOneToTotal(Integer.MAX_VALUE - 1);
+        verify(user).setTotal(com.bencodez.votingplugin.topvoter.TopVoter.AllTime, Integer.MAX_VALUE);
+        verify(sender).sendMessage(contains("Added AllTime total"));
+    }
+
     @Test void inlineRegistrationUsesMilestoneConventionsAndRemovesOldSyntax() {
         assertEquals("VotingPlugin.Commands.AdminVote.VoteMilestone.Check|VotingPlugin.Admin", command().getPerm());
         assertFalse(command().runCommand(sender, new String[] {"User", "Example", "CheckMilestones"}));

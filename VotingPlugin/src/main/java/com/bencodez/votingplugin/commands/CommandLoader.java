@@ -1558,7 +1558,15 @@ public class CommandLoader {
 						@Override
 						public void execute(CommandSender sender, String[] args) {
 							VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(args[1]);
-							user.setTotal(top, user.getTotal(top) + Integer.parseInt(args[4]));
+							int current = user.getTotal(top);
+							int total;
+							try {
+								total = Math.addExact(current, Integer.parseInt(args[4]));
+							} catch (ArithmeticException | NumberFormatException outOfRange) {
+								sender.sendMessage(MessageAPI.colorize("&cVote total out of range."));
+								return;
+							}
+							user.setTotal(top, total);
 							sender.sendMessage(
 									MessageAPI.colorize("&cAdded " + top.toString() + " total for " + args[1]));
 						}
