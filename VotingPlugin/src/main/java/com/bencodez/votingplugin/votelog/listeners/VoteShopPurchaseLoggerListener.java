@@ -1,7 +1,6 @@
 package com.bencodez.votingplugin.votelog.listeners;
 
-import java.time.LocalDateTime;
-import java.time.ZoneId;
+import java.util.concurrent.RejectedExecutionException;
 
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -9,6 +8,7 @@ import org.bukkit.event.Listener;
 
 import com.bencodez.votingplugin.VotingPluginMain;
 import com.bencodez.votingplugin.events.VoteShopPurchaseEvent;
+import com.bencodez.votingplugin.votelog.VoteLogMysqlTable;
 
 public class VoteShopPurchaseLoggerListener implements Listener {
 
@@ -28,8 +28,17 @@ public class VoteShopPurchaseLoggerListener implements Listener {
 			return;
 		}
 
-		plugin.getVoteLogMysqlTable().logVoteShopPurchase(event.getPlayerUuid().toString(), event.getPlayerName(),
-				LocalDateTime.now().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli(), event.getIdentifier(),
-				event.getCost());
+		VoteLogMysqlTable table = plugin.getVoteLogMysqlTable();
+		if (table == null) {
+			return;
+		}
+		// The event is on the server thread, which must not wait for the database.
+		long time = System.currentTimeMillis();
+		try {
+			plugin.getTimer().execute(() -> table.logVoteShopPurchase(event.getPlayerUuid().toString(),
+					event.getPlayerName(), time, event.getIdentifier(), event.getCost()));
+		} catch (RejectedExecutionException stopping) {
+			plugin.getLogger().warning("Vote shop purchase of " + event.getPlayerName() + " is missing in the vote log");
+		}
 	}
 }

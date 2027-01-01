@@ -580,9 +580,13 @@ class VoteShopPurchaseServiceTest {
 		try (org.mockito.MockedStatic<org.bukkit.Bukkit> bukkit = org.mockito.Mockito.mockStatic(org.bukkit.Bukkit.class)) {
 			bukkit.when(org.bukkit.Bukkit::getPluginManager).thenReturn(pluginManager);
 			bukkit.when(org.bukkit.Bukkit::isPrimaryThread).thenReturn(serverThread);
-			new VoteShopPurchaseService(plugin, definition).purchase(player, user, item, result::set);
+			new VoteShopPurchaseService(plugin, definition).purchase(player, user, item, value -> {
+				verify(pluginManager).callEvent(any());
+				result.set(value);
+			});
 			if (!serverThread) {
 				verify(pluginManager, never()).callEvent(any());
+				assertEquals(null, result.get(), "the caller must not go on before the event");
 				ArgumentCaptor<Runnable> onServerThread = ArgumentCaptor.forClass(Runnable.class);
 				verify(scheduler).runTask(eq(plugin), onServerThread.capture(), eq(player));
 				onServerThread.getValue().run();

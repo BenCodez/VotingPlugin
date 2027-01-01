@@ -136,12 +136,15 @@ public class VoteShopPurchaseService {
 	 * @param player the player
 	 * @param user   the user
 	 * @param item   the item
+	 * @param completion runs on the server thread after a purchase, and here when there was none
 	 * @return the result
 	 */
-	private VoteShopPurchaseResult purchaseLocal(Player player, VotingPluginUser user, VoteShopItem item) {
+	private VoteShopPurchaseResult purchaseLocal(Player player, VotingPluginUser user, VoteShopItem item,
+			Consumer<VoteShopPurchaseResult> completion) {
 		if (plugin.getConfigFile().isExtraVoteShopCheck()) user.cache();
 		VoteShopPurchaseResult validation = validatePurchase(player, user, item);
 		if (validation != VoteShopPurchaseResult.SUCCESS) {
+			completion.accept(validation);
 			return validation;
 		}
 
@@ -154,9 +157,10 @@ public class VoteShopPurchaseService {
 
 		VoteShopPurchaseResult debit = debitForPurchase(user, item);
 		if (debit != VoteShopPurchaseResult.SUCCESS) {
+			completion.accept(debit);
 			return debit;
 		}
-		completePurchase(player, user, item, placeholders, shopData);
+		completePurchase(player, user, item, placeholders, shopData, completion);
 		return VoteShopPurchaseResult.SUCCESS;
 	}
 
@@ -173,7 +177,7 @@ public class VoteShopPurchaseService {
 	public void purchase(Player player, VotingPluginUser user, VoteShopItem item,
 			Consumer<VoteShopPurchaseResult> completion) {
 		if (!usesMysqlPurchaseReservation(item)) {
-			completion.accept(purchaseLocal(player, user, item));
+			purchaseLocal(player, user, item, completion);
 			return;
 		}
 		VoteShopPurchaseResult validation = validateStaticPurchase(player, item);
@@ -232,7 +236,7 @@ public class VoteShopPurchaseService {
 	 */
 	@Deprecated
 	public VoteShopPurchaseResult purchase(Player player, VotingPluginUser user, VoteShopItem item) {
-		if (!usesMysqlPurchaseReservation(item)) return purchaseLocal(player, user, item);
+		if (!usesMysqlPurchaseReservation(item)) return purchaseLocal(player, user, item, ignored -> { });
 		VoteShopPurchaseResult validation = validateStaticPurchase(player, item);
 		if (validation != VoteShopPurchaseResult.SUCCESS) return validation;
 		purchase(player, user, item, ignored -> { });
@@ -547,17 +551,21 @@ public class VoteShopPurchaseService {
 	}
 
 	private void completePurchase(Player player, VotingPluginUser user, VoteShopItem item,
-			HashMap<String, String> placeholders, FileConfiguration shopData) {
+			HashMap<String, String> placeholders, FileConfiguration shopData,
+			Consumer<VoteShopPurchaseResult> completion) {
 		plugin.getLogger().info("VoteShop: " + user.getPlayerName() + "/" + user.getUUID() + " bought "
 				+ item.getIdentifier() + " for " + item.getCost());
 		plugin.getRewardHandler().giveReward(user, shopData, item.getRewardsPath(),
 				new RewardOptions().setOnline(true).setPlaceholders(placeholders));
+		Runnable finish = () -> {
+			completePurchasePresentation(player, user, item, placeholders);
+			completion.accept(VoteShopPurchaseResult.SUCCESS);
+		};
 		// Commands and menu clicks run asynchronously, but the purchase event is synchronous.
 		if (BukkitCompletionScheduler.isPlatformOwnedThread()) {
-			completePurchasePresentation(player, user, item, placeholders);
+			finish.run();
 		} else {
-			BukkitCompletionScheduler.run(plugin, player,
-					() -> completePurchasePresentation(player, user, item, placeholders));
+			BukkitCompletionScheduler.run(plugin, player, finish);
 		}
 	}
 
