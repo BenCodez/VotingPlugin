@@ -1597,8 +1597,13 @@ public class CommandLoader {
 
 					@Override
 					public void execute(CommandSender sender, String[] args) {
+						VoteSite site = plugin.getVoteSiteManager().resolveVoteSite(args[3], false);
+						if (site == null) {
+							sender.sendMessage(MessageAPI.colorize("&cUnknown vote site."));
+							return;
+						}
 						VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(args[1]);
-						user.resetLastVoted(plugin.getVoteSiteManager().getVoteSite(args[3], false));
+						user.resetLastVoted(site);
 						plugin.getCoolDownCheck().checkPerSite(user);
 						sender.sendMessage(
 								MessageAPI.colorize("&cVoted site reset for '" + args[1] + "'" + " on " + args[3]));
