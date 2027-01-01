@@ -552,7 +552,13 @@ public class VoteShopPurchaseService {
 				+ item.getIdentifier() + " for " + item.getCost());
 		plugin.getRewardHandler().giveReward(user, shopData, item.getRewardsPath(),
 				new RewardOptions().setOnline(true).setPlaceholders(placeholders));
-		completePurchasePresentation(player, user, item, placeholders);
+		// Commands and menu clicks run asynchronously, but the purchase event is synchronous.
+		if (BukkitCompletionScheduler.isPlatformOwnedThread()) {
+			completePurchasePresentation(player, user, item, placeholders);
+		} else {
+			BukkitCompletionScheduler.run(plugin, player,
+					() -> completePurchasePresentation(player, user, item, placeholders));
+		}
 	}
 
 	private void completePurchasePresentation(Player player, VotingPluginUser user, VoteShopItem item,
