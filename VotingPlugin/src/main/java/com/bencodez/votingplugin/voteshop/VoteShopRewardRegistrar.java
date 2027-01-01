@@ -28,7 +28,7 @@ public final class VoteShopRewardRegistrar {
 			}
 			for (String item : shop.getKeys(false)) {
 				plugin.addDirectlyDefinedRewards(DirectlyDefinedRewardPath.of(
-						"Categories." + category + "." + item + ".Rewards", plugin.getShopFile()));
+						"Categories." + category + ".Shop." + item + ".Rewards", plugin.getShopFile()));
 			}
 		}
 	}

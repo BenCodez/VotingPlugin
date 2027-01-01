@@ -101,6 +101,7 @@ import com.bencodez.votingplugin.util.BukkitCompletionScheduler;
 import com.bencodez.votingplugin.voteshop.service.VoteShopPurchaseResult;
 import com.bencodez.votingplugin.voteshop.shop.VoteShopEntry;
 import com.bencodez.votingplugin.voteshop.shop.VoteShopItem;
+import com.bencodez.votingplugin.voteshop.shop.VoteShopLoader;
 import com.bencodez.votingplugin.votesites.VoteSite;
 
 public class CommandLoader {
@@ -2171,10 +2172,22 @@ public class CommandLoader {
 
 					@Override
 					public void execute(CommandSender sender, String[] args) {
+						List<VoteShopItem> items = plugin.getVoteShopManager().getDefinition().findItems(args[3]);
+						if (items.isEmpty()) {
+							sendMessage(sender, "&cWrong voteshop item");
+							return;
+						}
+						if (items.size() > 1) {
+							sendMessage(sender, "&cSeveral categories have a voteshop item " + args[3] + ", nothing was given");
+							return;
+						}
 						VotingPluginUser user = plugin.getVotingPluginUserManager().getVotingPluginUser(args[1]);
-						plugin.getRewardHandler().giveReward(user, plugin.getConfigFile().getData(),
-								plugin.getShopFile().getShopIdentifierRewardsPath(args[3]), new RewardOptions());
-						sendMessage(sender, "&cVoteShop " + args[3] + " forced");
+						VoteShopItem item = items.get(0);
+						if (!plugin.getVoteShopManager().getPurchaseService().giveRewards(user, item)) {
+							sendMessage(sender, "&cVoteShop " + item.getIdentifier() + " has no rewards");
+							return;
+						}
+						sendMessage(sender, "&cVoteShop " + item.getIdentifier() + " forced");
 					}
 				});
 
@@ -3588,8 +3601,10 @@ public class CommandLoader {
 			@Override
 			public void reload() {
 				ArrayList<String> sites = new ArrayList<>();
-				for (String str : plugin.getShopFile().getShopIdentifiers()) {
-					sites.add(str);
+				for (VoteShopItem item : new VoteShopLoader().load(plugin.getShopFile()).getItems()) {
+					if (!sites.contains(item.getIdentifier())) {
+						sites.add(item.getIdentifier());
+					}
 				}
 				setReplace(sites);
 			}
