@@ -566,11 +566,15 @@ public class VoteShopPurchaseService {
 
 	/** Commands and menu clicks run asynchronously, but menus and the purchase event need the thread of the player. */
 	private void runForPlayer(Player player, Runnable task, Runnable playerHasLeft) {
-		if (BukkitCompletionScheduler.isPlatformOwnedThread()) {
+		var foliaLib = plugin.getBukkitScheduler().getFoliaLib();
+		// On Folia another region's thread is a server thread too, but not the one of this player.
+		if (foliaLib == null ? Bukkit.isPrimaryThread() : foliaLib.getImpl().isOwnedByCurrentRegion(player)) {
 			task.run();
 			return;
 		}
-		BukkitCompletionScheduler.run(plugin, player, task, playerHasLeft, () -> plugin.getLogger()
+		// Paper still runs the task of a player who left before the next tick.
+		Runnable checked = () -> (player.isOnline() ? task : playerHasLeft).run();
+		BukkitCompletionScheduler.run(plugin, player, checked, playerHasLeft, () -> plugin.getLogger()
 				.warning("Unable to report a vote shop purchase because the schedulers have stopped"));
 	}
 
