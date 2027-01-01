@@ -136,12 +136,15 @@ public class VoteShopPurchaseService {
 	 * @param player the player
 	 * @param user   the user
 	 * @param item   the item
+	 * @param completion gets the result on the thread of the player, after the event of a purchase
 	 * @return the result
 	 */
-	private VoteShopPurchaseResult purchaseLocal(Player player, VotingPluginUser user, VoteShopItem item) {
+	private VoteShopPurchaseResult purchaseLocal(Player player, VotingPluginUser user, VoteShopItem item,
+			Consumer<VoteShopPurchaseResult> completion) {
 		if (plugin.getConfigFile().isExtraVoteShopCheck()) user.cache();
 		VoteShopPurchaseResult validation = validatePurchase(player, user, item);
 		if (validation != VoteShopPurchaseResult.SUCCESS) {
+			runForPlayer(player, () -> completion.accept(validation), () -> { });
 			return validation;
 		}
 
@@ -154,9 +157,10 @@ public class VoteShopPurchaseService {
 
 		VoteShopPurchaseResult debit = debitForPurchase(user, item);
 		if (debit != VoteShopPurchaseResult.SUCCESS) {
+			runForPlayer(player, () -> completion.accept(debit), () -> { });
 			return debit;
 		}
-		completePurchase(player, user, item, placeholders, shopData);
+		completePurchase(player, user, item, placeholders, shopData, completion);
 		return VoteShopPurchaseResult.SUCCESS;
 	}
 
@@ -173,7 +177,7 @@ public class VoteShopPurchaseService {
 	public void purchase(Player player, VotingPluginUser user, VoteShopItem item,
 			Consumer<VoteShopPurchaseResult> completion) {
 		if (!usesMysqlPurchaseReservation(item)) {
-			completion.accept(purchaseLocal(player, user, item));
+			purchaseLocal(player, user, item, completion);
 			return;
 		}
 		VoteShopPurchaseResult validation = validateStaticPurchase(player, item);
@@ -232,7 +236,7 @@ public class VoteShopPurchaseService {
 	 */
 	@Deprecated
 	public VoteShopPurchaseResult purchase(Player player, VotingPluginUser user, VoteShopItem item) {
-		if (!usesMysqlPurchaseReservation(item)) return purchaseLocal(player, user, item);
+		if (!usesMysqlPurchaseReservation(item)) return purchaseLocal(player, user, item, ignored -> { });
 		VoteShopPurchaseResult validation = validateStaticPurchase(player, item);
 		if (validation != VoteShopPurchaseResult.SUCCESS) return validation;
 		purchase(player, user, item, ignored -> { });
@@ -565,12 +569,31 @@ public class VoteShopPurchaseService {
 	}
 
 	private void completePurchase(Player player, VotingPluginUser user, VoteShopItem item,
-			HashMap<String, String> placeholders, FileConfiguration shopData) {
+			HashMap<String, String> placeholders, FileConfiguration shopData,
+			Consumer<VoteShopPurchaseResult> completion) {
 		plugin.getLogger().info("VoteShop: " + user.getPlayerName() + "/" + user.getUUID() + " bought "
 				+ item.getIdentifier() + " for " + item.getCost());
 		plugin.getRewardHandler().giveReward(user, shopData, item.getRewardsPath(),
 				new RewardOptions().setOnline(true).setPlaceholders(placeholders));
-		completePurchasePresentation(player, user, item, placeholders);
+		// Somebody who has just left gets no menu any more, but other plugins still hear of the purchase.
+		runForPlayer(player, () -> {
+			completePurchasePresentation(player, user, item, placeholders);
+			completion.accept(VoteShopPurchaseResult.SUCCESS);
+		}, () -> completePurchasePresentation(player, user, item, placeholders));
+	}
+
+	/** Commands and menu clicks run asynchronously, but menus and the purchase event need the thread of the player. */
+	private void runForPlayer(Player player, Runnable task, Runnable playerHasLeft) {
+		var foliaLib = plugin.getBukkitScheduler().getFoliaLib();
+		// On Folia another region's thread is a server thread too, but not the one of this player.
+		if (foliaLib == null ? Bukkit.isPrimaryThread() : foliaLib.getImpl().isOwnedByCurrentRegion(player)) {
+			task.run();
+			return;
+		}
+		// Paper still runs the task of a player who left before the next tick.
+		Runnable checked = () -> (player.isOnline() ? task : playerHasLeft).run();
+		BukkitCompletionScheduler.run(plugin, player, checked, playerHasLeft, () -> plugin.getLogger()
+				.warning("Unable to report a vote shop purchase because the schedulers have stopped"));
 	}
 
 	private void completePurchasePresentation(Player player, VotingPluginUser user, VoteShopItem item,
