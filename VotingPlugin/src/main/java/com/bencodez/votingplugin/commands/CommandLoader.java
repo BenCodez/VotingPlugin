@@ -91,6 +91,7 @@ import com.bencodez.votingplugin.specialrewards.votemilestones.VoteMilestonesMan
 import com.bencodez.votingplugin.specialrewards.votestreak.VoteStreakDefinition;
 import com.bencodez.votingplugin.specialrewards.votestreak.VoteStreakType;
 import com.bencodez.votingplugin.topvoter.TopVoter;
+import com.bencodez.votingplugin.user.OfflineUuidMergeTransaction;
 import com.bencodez.votingplugin.user.VotingPluginUser;
 import com.bencodez.votingplugin.user.BedrockPrefixChange;
 import com.bencodez.votingplugin.user.OfflineVoteRewardRecoveryService;
@@ -2858,112 +2859,17 @@ public class CommandLoader {
 					}
 
 					try {
-						// Ensure canonical user exists/loaded
-						AdvancedCoreUser canonicalUser = plugin.getUserManager()
-								.getUser(UUID.fromString(canonicalUuid));
-						canonicalUser.userDataFetechMode(com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
+						// One transaction for each player: after a failure nothing of it has changed.
+						List<UUID> ids = new ArrayList<>();
+						for (String u : uuids) {
+							ids.add(UUID.fromString(u));
+						}
+						int removed = OfflineUuidMergeTransaction.merge(plugin, normName, UUID.fromString(canonicalUuid), ids);
 						canonicalEnsured++;
-
-						// Merge accumulators
-						int allTime = 0, month = 0, week = 0, day = 0, points = 0;
-						Map<String, Long> lastVotes = new HashMap<>();
-
-						// Merge ALL rows in this group into canonical (including canonical if present)
-						for (String u : uuids) {
-							UUID uid;
-							try {
-								uid = UUID.fromString(u);
-							} catch (Exception e) {
-								continue;
-							}
-
-							AdvancedCoreUser fromUser = plugin.getUserManager().getUser(uid);
-							if (fromUser == null) {
-								continue;
-							}
-							fromUser.userDataFetechMode(com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-
-							allTime += fromUser.getData().getInt("AllTimeTotal",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							month += fromUser.getData().getInt("MonthTotal",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							week += fromUser.getData().getInt("WeeklyTotal",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							day += fromUser.getData().getInt("DailyTotal",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							points += fromUser.getData().getInt("Points",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-
-							String lv = fromUser.getData().getString("LastVotes",
-									com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							if (lv != null && !lv.trim().isEmpty()) {
-								for (String line : lv.split(java.util.regex.Pattern.quote("%line%"))) {
-									String[] parts = line.split(java.util.regex.Pattern.quote("//"));
-									if (parts.length != 2) {
-										continue;
-									}
-									String site = parts[0];
-									long t;
-									try {
-										t = Long.parseLong(parts[1]);
-									} catch (Exception ex) {
-										continue;
-									}
-									lastVotes.merge(site, t, Math::max);
-								}
-							}
-						}
-
-						// Write merged values into canonical
-						canonicalUser.getData().setInt("AllTimeTotal", allTime);
-						canonicalUser.getData().setInt("MonthTotal", month);
-						canonicalUser.getData().setInt("WeeklyTotal", week);
-						canonicalUser.getData().setInt("DailyTotal", day);
-						// Point writes must use VotingPlugin's shared-storage mutator so this
-						// repair cannot enqueue an absolute cached write that later overwrites
-						// an atomic update from another server.
-						new VotingPluginUser(plugin, canonicalUser).setPoints(points);
-
-						// Rebuild LastVotes string
-						if (!lastVotes.isEmpty()) {
-							StringBuilder sb = new StringBuilder();
-							boolean first = true;
-							for (Map.Entry<String, Long> lv : lastVotes.entrySet()) {
-								if (!first) {
-									sb.append("%line%");
-								}
-								first = false;
-								sb.append(lv.getKey()).append("//").append(lv.getValue());
-							}
-							canonicalUser.getData().setString("LastVotes", sb.toString());
-						} else {
-							// optional: clear if none
-							// canonicalUser.getData().setString("LastVotes", "");
-						}
-
-						// Normalize stored PlayerName (your choice):
-						// - If you want to preserve "nice" casing, you could pick a representative name
-						// instead.
-						// - For strict consistency, store lowercased (normName) so future comparisons
-						// are stable.
-						canonicalUser.getData().setString("PlayerName", normName);
-
-						// Delete ALL non-canonical UUID rows for this normName
-						for (String u : uuids) {
-							if (u.equalsIgnoreCase(canonicalUuid)) {
-								continue;
-							}
-							try {
-								plugin.getUserManager().removeUUID(UUID.fromString(u));
-								rowsRemoved++;
-							} catch (Exception e) {
-								plugin.debug(e);
-							}
-						}
-
+						rowsRemoved += removed;
 						groupsApplied++;
 						sendMessage(sender, "&aRepaired &f" + normName + " &a-> &f" + canonicalUuid + " &a(merged "
-								+ uuids.size() + " rows, removed " + (uuids.size() - 1) + ")");
+								+ uuids.size() + " rows, removed " + removed + ")");
 
 					} catch (Exception e) {
 						sendMessage(sender, "&cFailed repairing group for &f" + normName + "&c: " + e.getMessage());
