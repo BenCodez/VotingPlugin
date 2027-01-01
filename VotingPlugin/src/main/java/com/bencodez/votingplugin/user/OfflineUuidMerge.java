@@ -79,11 +79,11 @@ final class OfflineUuidMerge {
 	/**
 	 * With PerServerPoints the column is {@code <server>_Points}, see {@link VotingPluginUser#getPointsPath()}. Servers,
 	 * streaks and shop items can have any name, so owed rewards, streaks and cooldowns can end like this too. Those are
-	 * no numbers.
+	 * no numbers. Upper and lower case do not count, because a database keeps the name that a column got first.
 	 */
 	private static boolean isPoints(String column, List<DataValue> values) {
-		return column.equalsIgnoreCase("Points")
-				|| column.endsWith("_Points") && values.stream().allMatch(DataValue::isInt);
+		String name = column.toLowerCase(Locale.ROOT);
+		return name.equals("points") || name.endsWith("_points") && values.stream().allMatch(DataValue::isInt);
 	}
 
 	/**
@@ -144,8 +144,12 @@ final class OfflineUuidMerge {
 		return latest;
 	}
 
-	/** The latest time of each milestone, "id|time;id|time". IDs stay escaped as they were stored. */
+	/**
+	 * The latest time of each milestone, "id|time;id|time". IDs stay escaped as they were stored. VoteMilestonesManager
+	 * removes backslashes twice when it reads, so two stored IDs can be the same milestone.
+	 */
 	private static String milestoneLimits(List<DataValue> values) {
+		Map<String, String> stored = new LinkedHashMap<>();
 		Map<String, Long> latest = new LinkedHashMap<>();
 		for (DataValue value : values) {
 			for (String entry : text(value).split("(?<!\\\\);")) {
@@ -154,15 +158,22 @@ final class OfflineUuidMerge {
 					continue;
 				}
 				try {
-					latest.merge(entry.substring(0, end), Long.parseLong(entry.substring(end + 1)), Math::max);
+					long time = Long.parseLong(entry.substring(end + 1));
+					String id = unescape(unescape(entry.substring(0, end)));
+					stored.putIfAbsent(id, entry.substring(0, end));
+					latest.merge(id, time, Math::max);
 				} catch (NumberFormatException damaged) {
 					// The plugin cannot read such an entry either.
 				}
 			}
 		}
 		List<String> entries = new ArrayList<>();
-		latest.forEach((id, time) -> entries.add(id + "|" + time));
+		latest.forEach((id, time) -> entries.add(stored.get(id) + "|" + time));
 		return String.join(";", entries);
+	}
+
+	private static String unescape(String text) {
+		return text.replaceAll("\\\\(.?)", "$1");
 	}
 
 	/** The newest vote of each site. */

@@ -86,10 +86,16 @@ class OfflineUuidMergeTest {
 	}
 
 	@Test
+	void theCaseOfAPointsColumnDoesNotMatter() {
+		assertEquals(Map.of("lobby_points", 105), merged(List.of(row("lobby_points", 100), row("lobby_points", 5))));
+		assertEquals(Map.of("lobby_points", 105), merged(List.of(row("lobby_points", 100), row("lobby_Points", 5))));
+	}
+
+	@Test
 	void aColumnThatCanBeABalanceOrADayIsNotGuessed() {
 		assertEquals(Map.of("LastVotes", "First//400", "AllSitesLast_a_Points", 100), merged(List.of(
 				row("LastVotes", "First//400", "AllSitesLast_a_Points", 0), row("AllSitesLast_a_Points", 100))));
-		for (String column : List.of("AllSitesLast_a_Points", "AlmostAllSitesLast_a_Points")) {
+		for (String column : List.of("AllSitesLast_a_Points", "AlmostAllSitesLast_a_Points", "AllSitesLast_a_points")) {
 			assertThrows(IllegalStateException.class, () -> merged(List.of(row(column, 100), row(column, 5))), column);
 		}
 	}
@@ -98,6 +104,14 @@ class OfflineUuidMergeTest {
 	void purchasesOfALimitedItemAreAdded() {
 		assertEquals(Map.of("VoteShopLimitdiamond", 3), merged(List.of(
 				row("VoteShopLimitdiamond", 1), row("VoteShopLimitdiamond", 2))));
+	}
+
+	@Test
+	void aMilestoneStoredInTwoWaysKeepsItsLatestTime() {
+		assertEquals(Map.of("VoteMilestoneLimits", "a\\\\b|9;c|3"), merged(List.of(
+				row("VoteMilestoneLimits", "a\\\\b|9"), row("VoteMilestoneLimits", "ab|4;c|3"))));
+		assertEquals(Map.of("VoteMilestoneLimits", "ab|9"), merged(List.of(
+				row("VoteMilestoneLimits", "ab|4"), row("VoteMilestoneLimits", "a\\\\b|9"))));
 	}
 
 	@Test
