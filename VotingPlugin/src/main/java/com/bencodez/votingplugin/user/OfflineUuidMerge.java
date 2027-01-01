@@ -20,7 +20,7 @@ import com.bencodez.simpleapi.sql.data.DataValueString;
  * here is kept from the row with the latest vote, or from another row when that
  * one has no value.
  */
-public final class OfflineUuidMerge {
+final class OfflineUuidMerge {
 	private static final String LINE = "%line%";
 	private static final String LAST_VOTES = "LastVotes";
 	private static final String MILESTONE_LIMITS = "VoteMilestoneLimits";
@@ -39,6 +39,10 @@ public final class OfflineUuidMerge {
 	private static final Set<String> EITHER = lower("NameMCLikeRewardClaimed", "NameMCLikeRewardPending",
 			"TopVoterIgnore");
 
+	/** Columns that end with the name of a server, streak or shop item, which can itself end with "_points". */
+	private static final Set<String> OTHER_NAMED = lower("OfflineRewards", "CoolDownCheck_", "VoteStreak_",
+			"VoteStreakGroup_", "VoteShopLimit", "AllSitesLast_", "AlmostAllSitesLast_");
+
 	private OfflineUuidMerge() {
 	}
 
@@ -46,7 +50,7 @@ public final class OfflineUuidMerge {
 	 * @param rows the stored values of each row, as read from the storage
 	 * @return the values of the one row that remains
 	 */
-	public static HashMap<String, DataValue> merge(List<? extends Map<String, DataValue>> rows) {
+	static HashMap<String, DataValue> merge(List<? extends Map<String, DataValue>> rows) {
 		List<Map<String, DataValue>> ordered = new ArrayList<>(rows);
 		ordered.sort((one, other) -> Long.compare(latestVote(other), latestVote(one)));
 
@@ -77,9 +81,7 @@ public final class OfflineUuidMerge {
 	}
 
 	private static boolean isPoints(String name) {
-		// A streak can have any name, so VoteStreak_<name> and VoteStreakGroup_<type>_<name> can end like this too.
-		return name.equals("points") || name.endsWith("_points") && !name.startsWith("votestreak_")
-				&& !name.startsWith("votestreakgroup_");
+		return name.equals("points") || name.endsWith("_points") && OTHER_NAMED.stream().noneMatch(name::startsWith);
 	}
 
 	private static DataValue combine(String name, List<DataValue> values) {

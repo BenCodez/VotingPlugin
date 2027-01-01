@@ -11,7 +11,6 @@ import org.junit.jupiter.api.Test;
 import com.bencodez.simpleapi.sql.data.DataValue;
 import com.bencodez.simpleapi.sql.data.DataValueInt;
 import com.bencodez.simpleapi.sql.data.DataValueString;
-import com.bencodez.votingplugin.user.OfflineUuidMerge;
 
 /** /av MergeOfflineUUIDs deletes the old rows, so what this leaves out is lost. */
 class OfflineUuidMergeTest {
@@ -26,7 +25,7 @@ class OfflineUuidMergeTest {
 
 	private static Map<String, Object> merged(List<HashMap<String, DataValue>> rows) {
 		Map<String, Object> plain = new HashMap<>();
-		OfflineUuidMerge.merge(rows)
+		OfflineUuidMergeAccess.merge(rows)
 				.forEach((name, value) -> plain.put(name, value.isInt() ? (Object) value.getInt() : value.getString()));
 		return plain;
 	}
@@ -65,6 +64,16 @@ class OfflineUuidMergeTest {
 		assertEquals(Map.of("votestreaklobby_Points", 105, "VoteStreak_Points", "2026-12-31|3|1|true||0||3"), merged(List.of(
 				row("LastVotes", "", "votestreaklobby_Points", 100, "VoteStreak_Points", "2026-12-31|3|1|true||0||3"),
 				row("votestreaklobby_Points", 5, "VoteStreak_Points", "2026-12-30|2|1|true||0||2"))));
+	}
+
+	@Test
+	void otherColumnsOfAServerNamedLikePointsAreNoBalance() {
+		assertEquals(Map.of("LastVotes", "First//400", "OfflineRewardssurvival_points", "a%line%b", "survival_points_Points", 3,
+				"CoolDownCheck_survival_points", "true", "AllSitesLast_survival_points", 365), merged(List.of(
+				row("LastVotes", "First//400", "OfflineRewardssurvival_points", "a", "survival_points_Points", 1,
+						"CoolDownCheck_survival_points", "true", "AllSitesLast_survival_points", 365),
+				row("OfflineRewardssurvival_points", "b", "survival_points_Points", 2, "CoolDownCheck_survival_points", "false",
+						"AllSitesLast_survival_points", 360))));
 	}
 
 	@Test

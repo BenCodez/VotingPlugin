@@ -24,8 +24,6 @@ import com.bencodez.advancedcore.api.user.usercache.keys.UserDataKeyString;
 import com.bencodez.advancedcore.core.user.storage.sql.SqlBackendLogger;
 import com.bencodez.advancedcore.core.user.storage.sql.SqlUserSchema;
 import com.bencodez.advancedcore.core.user.storage.sql.SqliteUserBackend;
-import com.bencodez.votingplugin.user.OfflineUuidMergeTransaction;
-import com.bencodez.votingplugin.user.OfflineUuidMergeTransaction.Table;
 
 /** The merge on a real SQLite file: all of a player moves, or nothing changes. */
 class OfflineUuidMergeTransactionTest {
@@ -79,8 +77,8 @@ class OfflineUuidMergeTransactionTest {
 	}
 
 	private int merge(UUID... ids) {
-		return backend.user(RIGHT).transaction(UserStorage.SQLITE, Map.of(), scope -> OfflineUuidMergeTransaction
-				.merge(scope, Table.sqlite("Users"), KEYS, "alice", RIGHT, List.of(ids)));
+		return backend.user(RIGHT).transaction(UserStorage.SQLITE, Map.of(), scope -> OfflineUuidMergeAccess
+				.mergeInSqlite(scope, "Users", KEYS, "alice", RIGHT, List.of(ids)));
 	}
 
 	@Test

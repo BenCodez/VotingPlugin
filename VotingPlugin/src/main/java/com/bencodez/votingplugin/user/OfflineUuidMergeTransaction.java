@@ -33,7 +33,7 @@ import com.bencodez.votingplugin.VotingPluginMain;
  */
 public final class OfflineUuidMergeTransaction {
 	/** How the user table is addressed in SQL. */
-	public record Table(String name, UnaryOperator<String> quote, String uuidParameter, String lock) {
+	record Table(String name, UnaryOperator<String> quote, String uuidParameter, String lock) {
 		static Table of(VotingPluginMain plugin, UserStorage storage) {
 			if (storage == UserStorage.SQLITE) {
 				return sqlite(plugin.getSQLiteUserTable().getName());
@@ -44,7 +44,7 @@ public final class OfflineUuidMergeTransaction {
 		}
 
 		/** SQLite has no row locks; its transaction already holds the whole file. */
-		public static Table sqlite(String name) {
+		static Table sqlite(String name) {
 			return new Table(name, column -> '"' + column.replace("\"", "\"\"") + '"', "?", "");
 		}
 
@@ -104,7 +104,7 @@ public final class OfflineUuidMergeTransaction {
 	}
 
 	/** The part inside the transaction. An exception rolls everything back. */
-	public static int merge(TransactionScope scope, Table table, List<UserDataKey> keys, String name, UUID target,
+	static int merge(TransactionScope scope, Table table, List<UserDataKey> keys, String name, UUID target,
 			List<UUID> uuids) throws SQLException {
 		return new OfflineUuidMergeTransaction(scope, table, keys).merge(name, target, uuids);
 	}
