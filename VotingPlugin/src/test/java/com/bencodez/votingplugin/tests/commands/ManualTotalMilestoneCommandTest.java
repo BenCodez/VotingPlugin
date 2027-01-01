@@ -70,6 +70,42 @@ class ManualTotalMilestoneCommandTest {
         if (singleton != null) singleton.set(null, previous);
         AdvancedCorePlugin.setInstance(oldCore);
     }
+    private void resetSite(String name) {
+        TabCompleteHandler.getInstance().addTabCompleteOption("(Sitename)", new ArrayList<>(List.of("ExampleSite")));
+        var reset = plugin.getAdminVoteCommand().stream()
+                .filter(h -> java.util.Arrays.asList(h.getArgs()).contains("ResetVotedSite")).findFirst().orElseThrow();
+        try (var bukkit = mockStatic(Bukkit.class)) {
+            bukkit.when(Bukkit::getOnlinePlayers).thenReturn(List.of());
+            assertTrue(reset.runCommand(sender, new String[] {"User", "Example", "ResetVotedSite", name}));
+            framework.remove().run();
+        }
+    }
+
+    @Test void unknownVoteSiteDoesNotResetTheUserOrCreateASite() {
+        when(plugin.getVoteSiteManager().getVoteSite("Missing", false)).thenReturn(null);
+        when(plugin.getVoteSiteManager().resolveVoteSite("Missing", false)).thenReturn(null);
+        when(user.getLastVotes()).thenReturn(new java.util.HashMap<>());
+        doCallRealMethod().when(user).resetLastVoted(any());
+        doCallRealMethod().when(user).setLastVotes(any());
+
+        resetSite("Missing");
+
+        verify(plugin.getVoteSiteManager(), never()).getVoteSite("Missing", false);
+        verify(user, never()).resetLastVoted(any());
+        verify(plugin.getCoolDownCheck(), never()).checkPerSite(user);
+        verify(sender).sendMessage(contains("Unknown vote site"));
+    }
+
+    @Test void knownVoteSiteStillResetsAndRechecksCooldown() {
+        var site = mock(com.bencodez.votingplugin.votesites.VoteSite.class);
+        when(plugin.getVoteSiteManager().getVoteSite("ExampleSite", false)).thenReturn(site);
+        when(plugin.getVoteSiteManager().resolveVoteSite("ExampleSite", false)).thenReturn(site);
+        resetSite("ExampleSite");
+        verify(user).resetLastVoted(site);
+        verify(plugin.getCoolDownCheck()).checkPerSite(user);
+        verify(sender).sendMessage(contains("Voted site reset"));
+    }
+
     CommandHandler command() {
         return plugin.getAdminVoteCommand().stream()
                 .filter(h -> java.util.Arrays.equals(h.getArgs(), new String[] {"VoteMilestone&VM", "Check", "(player)"}))
