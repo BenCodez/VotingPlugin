@@ -136,7 +136,7 @@ public class VoteShopPurchaseService {
 	 * @param player the player
 	 * @param user   the user
 	 * @param item   the item
-	 * @param completion runs on the server thread after a purchase, and here when there was none
+	 * @param completion gets the result on the thread of the player, after the event of a purchase
 	 * @return the result
 	 */
 	private VoteShopPurchaseResult purchaseLocal(Player player, VotingPluginUser user, VoteShopItem item,
@@ -144,7 +144,7 @@ public class VoteShopPurchaseService {
 		if (plugin.getConfigFile().isExtraVoteShopCheck()) user.cache();
 		VoteShopPurchaseResult validation = validatePurchase(player, user, item);
 		if (validation != VoteShopPurchaseResult.SUCCESS) {
-			completion.accept(validation);
+			runForPlayer(player, () -> completion.accept(validation), () -> { });
 			return validation;
 		}
 
@@ -157,7 +157,7 @@ public class VoteShopPurchaseService {
 
 		VoteShopPurchaseResult debit = debitForPurchase(user, item);
 		if (debit != VoteShopPurchaseResult.SUCCESS) {
-			completion.accept(debit);
+			runForPlayer(player, () -> completion.accept(debit), () -> { });
 			return debit;
 		}
 		completePurchase(player, user, item, placeholders, shopData, completion);
@@ -557,16 +557,21 @@ public class VoteShopPurchaseService {
 				+ item.getIdentifier() + " for " + item.getCost());
 		plugin.getRewardHandler().giveReward(user, shopData, item.getRewardsPath(),
 				new RewardOptions().setOnline(true).setPlaceholders(placeholders));
-		Runnable finish = () -> {
+		// Somebody who has just left gets no menu any more, but other plugins still hear of the purchase.
+		runForPlayer(player, () -> {
 			completePurchasePresentation(player, user, item, placeholders);
 			completion.accept(VoteShopPurchaseResult.SUCCESS);
-		};
-		// Commands and menu clicks run asynchronously, but the purchase event is synchronous.
+		}, () -> completePurchasePresentation(player, user, item, placeholders));
+	}
+
+	/** Commands and menu clicks run asynchronously, but menus and the purchase event need the thread of the player. */
+	private void runForPlayer(Player player, Runnable task, Runnable playerHasLeft) {
 		if (BukkitCompletionScheduler.isPlatformOwnedThread()) {
-			finish.run();
-		} else {
-			BukkitCompletionScheduler.run(plugin, player, finish);
+			task.run();
+			return;
 		}
+		BukkitCompletionScheduler.run(plugin, player, task, playerHasLeft, () -> plugin.getLogger()
+				.warning("Unable to report a vote shop purchase because the schedulers have stopped"));
 	}
 
 	private void completePurchasePresentation(Player player, VotingPluginUser user, VoteShopItem item,

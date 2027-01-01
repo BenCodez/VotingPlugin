@@ -358,8 +358,11 @@ class VoteShopPurchaseServiceTest {
 		when(user.getPoints()).thenReturn(0);
 		AtomicReference<VoteShopPurchaseResult> result = new AtomicReference<>();
 
-		new VoteShopPurchaseService(plugin, definition).purchase(mock(org.bukkit.entity.Player.class), user, item,
-				result::set);
+		try (org.mockito.MockedStatic<org.bukkit.Bukkit> bukkit = org.mockito.Mockito.mockStatic(org.bukkit.Bukkit.class)) {
+			bukkit.when(org.bukkit.Bukkit::isPrimaryThread).thenReturn(true);
+			new VoteShopPurchaseService(plugin, definition).purchase(mock(org.bukkit.entity.Player.class), user, item,
+					result::set);
+		}
 
 		assertEquals(VoteShopPurchaseResult.NOT_ENOUGH_POINTS, result.get());
 		InOrder refreshBeforeValidation = inOrder(user);
@@ -596,6 +599,60 @@ class VoteShopPurchaseServiceTest {
 			verify(pluginManager).callEvent(event.capture());
 			assertFalse(event.getValue().isAsynchronous());
 			verify(user).sendMessage("Purchased");
+		}
+	}
+
+	@Test
+	void failedLocalPurchaseIsReportedOnTheServerThread() {
+		VotingPluginMain plugin = mock(VotingPluginMain.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+		com.bencodez.simpleapi.scheduler.BukkitScheduler scheduler =
+				mock(com.bencodez.simpleapi.scheduler.BukkitScheduler.class);
+		when(plugin.getBukkitScheduler()).thenReturn(scheduler);
+		when(plugin.getStorageType()).thenReturn(com.bencodez.advancedcore.api.user.UserStorage.SQLITE);
+		VoteShopItem item = mock(VoteShopItem.class);
+		org.bukkit.entity.Player player = mock(org.bukkit.entity.Player.class);
+		AtomicReference<VoteShopPurchaseResult> result = new AtomicReference<>();
+
+		new VoteShopPurchaseService(plugin, mock(VoteShopDefinition.class)).purchase(player, purchaseUser(), item,
+				result::set);
+
+		assertEquals(null, result.get());
+		ArgumentCaptor<Runnable> onServerThread = ArgumentCaptor.forClass(Runnable.class);
+		verify(scheduler).runTask(eq(plugin), onServerThread.capture(), eq(player));
+		onServerThread.getValue().run();
+		assertEquals(VoteShopPurchaseResult.SHOP_DISABLED, result.get());
+	}
+
+	@Test
+	void localPurchaseOfAPlayerWhoHasLeftFiresItsEventButOpensNothing() {
+		VotingPluginMain plugin = mock(VotingPluginMain.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+		com.bencodez.simpleapi.scheduler.BukkitScheduler scheduler =
+				mock(com.bencodez.simpleapi.scheduler.BukkitScheduler.class);
+		when(plugin.getBukkitScheduler()).thenReturn(scheduler);
+		when(plugin.getStorageType()).thenReturn(com.bencodez.advancedcore.api.user.UserStorage.SQLITE);
+		VoteShopDefinition definition = mock(VoteShopDefinition.class);
+		when(definition.isEnabled()).thenReturn(true);
+		VoteShopItem item = mock(VoteShopItem.class);
+		when(item.getPermission()).thenReturn("");
+		when(item.getIdentifier()).thenReturn("daily");
+		when(item.getRewardsPath()).thenReturn("Shop.daily.Rewards");
+		when(item.getPurchaseMessage()).thenReturn("Purchased");
+		VotingPluginUser user = purchaseUser();
+		when(user.removePoints(0, true)).thenReturn(true);
+		org.bukkit.entity.Player player = mock(org.bukkit.entity.Player.class);
+		org.mockito.Mockito.doThrow(new IllegalStateException("retired")).when(scheduler).runTask(eq(plugin),
+				any(Runnable.class), eq(player));
+		org.bukkit.plugin.PluginManager pluginManager = mock(org.bukkit.plugin.PluginManager.class);
+		AtomicReference<VoteShopPurchaseResult> result = new AtomicReference<>();
+
+		try (org.mockito.MockedStatic<org.bukkit.Bukkit> bukkit = org.mockito.Mockito.mockStatic(org.bukkit.Bukkit.class)) {
+			bukkit.when(org.bukkit.Bukkit::getPluginManager).thenReturn(pluginManager);
+			new VoteShopPurchaseService(plugin, definition).purchase(player, user, item, result::set);
+			ArgumentCaptor<Runnable> global = ArgumentCaptor.forClass(Runnable.class);
+			verify(scheduler).runTask(eq(plugin), global.capture());
+			global.getValue().run();
+			verify(pluginManager).callEvent(any(com.bencodez.votingplugin.events.VoteShopPurchaseEvent.class));
+			assertEquals(null, result.get());
 		}
 	}
 
