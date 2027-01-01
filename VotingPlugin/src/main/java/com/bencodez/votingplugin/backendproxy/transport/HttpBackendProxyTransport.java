@@ -125,7 +125,7 @@ public final class HttpBackendProxyTransport implements BackendProxyTransport {
 	}
 
 	/** Reconcile interrupted callbacks before the HTTP connector takes ownership of the journal. */
-	public static void recoverReceipts(Path directory, String server, ProcessedVoteCache receipts) throws IOException {
+	private static void recoverReceipts(Path directory, String server, ProcessedVoteCache receipts) throws IOException {
 		HttpInboundRecovery.recover(directory, running -> {
 			var decisions = new HashMap<String, Resolution>();
 			var channels = List.of(VotingPluginWire.SUB_VOTE, VotingPluginWire.SUB_VOTE_ONLINE,
