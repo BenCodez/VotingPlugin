@@ -2904,23 +2904,6 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	}
 
 	/**
-	 * Writes the points of one column and returns only when the storage has them. For a repair that
-	 * deletes the source afterwards and also has the balances of other servers with PerServerPoints.
-	 * Call it where waiting for the storage is allowed.
-	 * @param pointsColumn the column, see {@link #getPointsPath()}
-	 * @param value the number of points
-	 * @throws IllegalStateException when the points were not stored
-	 */
-	public void setPointsConfirmed(String pointsColumn, int value) {
-		SharedMysqlPointMutator sharedPoints = new SharedMysqlPointMutator(plugin);
-		if (!sharedPoints.usesMysqlPointMutations()) {
-			getUserData().setInt(pointsColumn, value, false);
-		} else if (!sharedPoints.setCommittedInColumn(this, value, pointsColumn)) {
-			throw new IllegalStateException("The points of " + getUUID() + " were not stored");
-		}
-	}
-
-	/**
 	 * Sets the points of the user asynchronously.
 	 *
 	 * @param value the number of points

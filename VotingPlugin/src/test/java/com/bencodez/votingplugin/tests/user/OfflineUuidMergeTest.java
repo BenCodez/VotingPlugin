@@ -54,21 +54,17 @@ class OfflineUuidMergeTest {
 	}
 
 	@Test
-	void theBalanceOfEveryServerIsAddedAndTakenOut() {
-		HashMap<String, DataValue> merged = OfflineUuidMerge.merge(List.of(
-				row("lobby_Points", 100, "survival_Points", 5, "Points", 1, "AllTimeTotal", 1),
-				row("LastVotes", "First//400", "lobby_Points", 0, "survival_Points", 7, "AllTimeTotal", 1)));
-		assertEquals(Map.of("lobby_Points", 100, "survival_Points", 12, "Points", 1), OfflineUuidMerge.takePoints(merged));
-		assertEquals(java.util.Set.of("LastVotes", "AllTimeTotal"), merged.keySet());
+	void theBalanceOfEveryServerIsAdded() {
+		assertEquals(Map.of("lobby_Points", 100, "survival_Points", 12, "Points", 1, "LastVotes", "First//400"), merged(List.of(
+				row("lobby_Points", 100, "survival_Points", 5, "Points", 1),
+				row("LastVotes", "First//400", "lobby_Points", 0, "survival_Points", 7))));
 	}
 
 	@Test
 	void aStreakNamedPointsIsNoBalanceButAServerNamedLikeAStreakHasOne() {
-		HashMap<String, DataValue> merged = OfflineUuidMerge.merge(List.of(
-				row("votestreaklobby_Points", 100, "VoteStreak_Points", "2026-12-31|3|1|true||0||3"),
-				row("votestreaklobby_Points", 5)));
-		assertEquals(Map.of("votestreaklobby_Points", 105), OfflineUuidMerge.takePoints(merged));
-		assertEquals(java.util.Set.of("VoteStreak_Points"), merged.keySet());
+		assertEquals(Map.of("votestreaklobby_Points", 105, "VoteStreak_Points", "2026-12-31|3|1|true||0||3"), merged(List.of(
+				row("LastVotes", "", "votestreaklobby_Points", 100, "VoteStreak_Points", "2026-12-31|3|1|true||0||3"),
+				row("votestreaklobby_Points", 5, "VoteStreak_Points", "2026-12-30|2|1|true||0||2"))));
 	}
 
 	@Test

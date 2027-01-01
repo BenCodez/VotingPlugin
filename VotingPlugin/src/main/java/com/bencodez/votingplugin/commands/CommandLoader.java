@@ -53,7 +53,6 @@ import com.bencodez.simpleapi.updater.Updater;
 import com.bencodez.simpleapi.valuerequest.InputMethod;
 import com.bencodez.simpleapi.valuerequest.StringListener;
 import com.bencodez.simpleapi.valuerequest.ValueRequest;
-import com.bencodez.simpleapi.sql.data.DataValue;
 import com.bencodez.votingplugin.VotingPluginMain;
 import com.bencodez.votingplugin.core.maintenance.MaintenanceConfirmation;
 import com.bencodez.votingplugin.commands.executers.CommandAliases;
@@ -92,7 +91,7 @@ import com.bencodez.votingplugin.specialrewards.votemilestones.VoteMilestonesMan
 import com.bencodez.votingplugin.specialrewards.votestreak.VoteStreakDefinition;
 import com.bencodez.votingplugin.specialrewards.votestreak.VoteStreakType;
 import com.bencodez.votingplugin.topvoter.TopVoter;
-import com.bencodez.votingplugin.user.OfflineUuidMerge;
+import com.bencodez.votingplugin.user.OfflineUuidMergeTransaction;
 import com.bencodez.votingplugin.user.VotingPluginUser;
 import com.bencodez.votingplugin.user.BedrockPrefixChange;
 import com.bencodez.votingplugin.user.OfflineVoteRewardRecoveryService;
@@ -2860,69 +2859,17 @@ public class CommandLoader {
 					}
 
 					try {
-						// Ensure canonical user exists/loaded
-						AdvancedCoreUser canonicalUser = plugin.getUserManager()
-								.getUser(UUID.fromString(canonicalUuid));
-						canonicalUser.userDataFetechMode(com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
+						// One transaction for each player: after a failure nothing of it has changed.
+						List<UUID> ids = new ArrayList<>();
+						for (String u : uuids) {
+							ids.add(UUID.fromString(u));
+						}
+						int removed = OfflineUuidMergeTransaction.merge(plugin, normName, UUID.fromString(canonicalUuid), ids);
 						canonicalEnsured++;
-
-						// Merge ALL rows in this group into canonical (including canonical if present)
-						List<Map<String, DataValue>> rows = new ArrayList<>();
-						List<String> movedVotes = new ArrayList<>();
-						boolean rewardsUnfinished = false;
-						for (String u : uuids) {
-							VotingPluginUser fromUser = plugin.getVotingPluginUserManager()
-									.getVotingPluginUser(UUID.fromString(u), false);
-							fromUser.userDataFetechMode(com.bencodez.advancedcore.api.user.UserDataFetchMode.NO_CACHE);
-							rewardsUnfinished |= fromUser.isOfflineVoteRewardReplayActive()
-									|| !fromUser.getPendingOfflineVoteRewardBatch().isEmpty();
-							rows.add(fromUser.getData().getValues());
-							if (!u.equalsIgnoreCase(canonicalUuid)) {
-								movedVotes.addAll(fromUser.getOfflineVotes());
-							}
-						}
-						if (rewardsUnfinished) {
-							sendMessage(sender, "&cSkipped &f" + normName
-									+ "&c: offline vote rewards are unfinished, use /av OfflineVoteRecovery first");
-							continue;
-						}
-
-						// Normalize stored PlayerName (your choice):
-						// - If you want to preserve "nice" casing, you could pick a representative name
-						// instead.
-						// - For strict consistency, store lowercased (normName) so future comparisons
-						// are stable.
-						canonicalUser.getData().setString("PlayerName", normName);
-
-						// Write merged values into canonical
-						HashMap<String, DataValue> merged = OfflineUuidMerge.merge(rows);
-						Map<String, Integer> points = OfflineUuidMerge.takePoints(merged);
-						VotingPluginUser votingUser = new VotingPluginUser(plugin, canonicalUser);
-						// Point writes must use VotingPlugin's shared-storage mutator so this
-						// repair cannot enqueue an absolute cached write that later overwrites
-						// an atomic update from another server. They come first: when one is not
-						// stored, this group ends here and every old row stays.
-						points.forEach(votingUser::setPointsConfirmed);
-						canonicalUser.getData().setValues(merged);
-						// Added to the stored queue, so a vote that another server queues meanwhile stays.
-						movedVotes.forEach(votingUser::addOfflineVote);
-
-						// Delete ALL non-canonical UUID rows for this normName
-						for (String u : uuids) {
-							if (u.equalsIgnoreCase(canonicalUuid)) {
-								continue;
-							}
-							try {
-								plugin.getUserManager().removeUUID(UUID.fromString(u));
-								rowsRemoved++;
-							} catch (Exception e) {
-								plugin.debug(e);
-							}
-						}
-
+						rowsRemoved += removed;
 						groupsApplied++;
 						sendMessage(sender, "&aRepaired &f" + normName + " &a-> &f" + canonicalUuid + " &a(merged "
-								+ uuids.size() + " rows, removed " + (uuids.size() - 1) + ")");
+								+ uuids.size() + " rows, removed " + removed + ")");
 
 					} catch (Exception e) {
 						sendMessage(sender, "&cFailed repairing group for &f" + normName + "&c: " + e.getMessage());

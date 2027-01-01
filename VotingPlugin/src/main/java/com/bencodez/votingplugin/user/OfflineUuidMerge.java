@@ -76,21 +76,6 @@ public final class OfflineUuidMerge {
 		return merged;
 	}
 
-	/**
-	 * Takes the balances out of the merged values, because points have their own writer.
-	 * With PerServerPoints each server has its own column, see {@link VotingPluginUser#getPointsPath()}.
-	 */
-	public static Map<String, Integer> takePoints(Map<String, DataValue> merged) {
-		Map<String, Integer> points = new LinkedHashMap<>();
-		merged.forEach((name, value) -> {
-			if (isPoints(name.toLowerCase(Locale.ROOT))) {
-				points.put(name, wholeNumber(value));
-			}
-		});
-		merged.keySet().removeAll(points.keySet());
-		return points;
-	}
-
 	private static boolean isPoints(String name) {
 		// A streak can have any name, so VoteStreak_<name> and VoteStreakGroup_<type>_<name> can end like this too.
 		return name.equals("points") || name.endsWith("_points") && !name.startsWith("votestreak_")
@@ -227,11 +212,6 @@ public final class OfflineUuidMerge {
 		} catch (NumberFormatException damaged) {
 			return 0;
 		}
-	}
-
-	/** The number of a stored value, whichever type its column has. */
-	private static int wholeNumber(DataValue value) {
-		return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, number(value)));
 	}
 
 	private static DataValue like(DataValue sample, long number) {
