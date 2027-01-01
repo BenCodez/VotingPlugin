@@ -537,6 +537,24 @@ public class VoteShopPurchaseService {
 		}
 	}
 
+	/**
+	 * Gives the rewards of an item without a purchase: no points are taken and no limit is counted. A player who is
+	 * offline gets them on the next join.
+	 *
+	 * @param user the user
+	 * @param item the item
+	 * @return false if the item has no rewards
+	 */
+	public boolean giveRewards(VotingPluginUser user, VoteShopItem item) {
+		FileConfiguration shopData = plugin.getShopFile().getData();
+		if (!plugin.getRewardHandler().hasRewards(shopData, item.getRewardsPath())) {
+			return false;
+		}
+		plugin.getRewardHandler().giveReward(user, shopData, item.getRewardsPath(),
+				new RewardOptions().setPlaceholders(purchasePlaceholders(item)));
+		return true;
+	}
+
 	private HashMap<String, String> purchasePlaceholders(VoteShopItem item) {
 		HashMap<String, String> placeholders = new HashMap<String, String>();
 		placeholders.put("identifier", item.getIdentifierName());
