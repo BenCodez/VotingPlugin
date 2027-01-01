@@ -92,7 +92,9 @@ public final class OfflineUuidMerge {
 	}
 
 	private static boolean isPoints(String name) {
-		return name.equals("points") || name.endsWith("_points") && !name.startsWith("votestreak");
+		// A streak can have any name, so VoteStreak_<name> and VoteStreakGroup_<type>_<name> can end like this too.
+		return name.equals("points") || name.endsWith("_points") && !name.startsWith("votestreak_")
+				&& !name.startsWith("votestreakgroup_");
 	}
 
 	private static DataValue combine(String name, List<DataValue> values) {

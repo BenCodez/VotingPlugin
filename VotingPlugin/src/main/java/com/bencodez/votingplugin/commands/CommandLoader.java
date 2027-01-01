@@ -2887,24 +2887,25 @@ public class CommandLoader {
 							continue;
 						}
 
-						// Write merged values into canonical
-						HashMap<String, DataValue> merged = OfflineUuidMerge.merge(rows);
-						Map<String, Integer> points = OfflineUuidMerge.takePoints(merged);
-						canonicalUser.getData().setValues(merged);
-						VotingPluginUser votingUser = new VotingPluginUser(plugin, canonicalUser);
-						// Point writes must use VotingPlugin's shared-storage mutator so this
-						// repair cannot enqueue an absolute cached write that later overwrites
-						// an atomic update from another server.
-						points.forEach(votingUser::setPoints);
-						// Added to the stored queue, so a vote that another server queues meanwhile stays.
-						movedVotes.forEach(votingUser::addOfflineVote);
-
 						// Normalize stored PlayerName (your choice):
 						// - If you want to preserve "nice" casing, you could pick a representative name
 						// instead.
 						// - For strict consistency, store lowercased (normName) so future comparisons
 						// are stable.
 						canonicalUser.getData().setString("PlayerName", normName);
+
+						// Write merged values into canonical
+						HashMap<String, DataValue> merged = OfflineUuidMerge.merge(rows);
+						Map<String, Integer> points = OfflineUuidMerge.takePoints(merged);
+						VotingPluginUser votingUser = new VotingPluginUser(plugin, canonicalUser);
+						// Point writes must use VotingPlugin's shared-storage mutator so this
+						// repair cannot enqueue an absolute cached write that later overwrites
+						// an atomic update from another server. They come first: when one is not
+						// stored, this group ends here and every old row stays.
+						points.forEach(votingUser::setPointsConfirmed);
+						canonicalUser.getData().setValues(merged);
+						// Added to the stored queue, so a vote that another server queues meanwhile stays.
+						movedVotes.forEach(votingUser::addOfflineVote);
 
 						// Delete ALL non-canonical UUID rows for this normName
 						for (String u : uuids) {

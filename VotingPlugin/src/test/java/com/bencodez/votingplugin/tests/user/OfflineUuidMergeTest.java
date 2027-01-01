@@ -63,6 +63,15 @@ class OfflineUuidMergeTest {
 	}
 
 	@Test
+	void aStreakNamedPointsIsNoBalanceButAServerNamedLikeAStreakHasOne() {
+		HashMap<String, DataValue> merged = OfflineUuidMerge.merge(List.of(
+				row("votestreaklobby_Points", 100, "VoteStreak_Points", "2026-12-31|3|1|true||0||3"),
+				row("votestreaklobby_Points", 5)));
+		assertEquals(Map.of("votestreaklobby_Points", 105), OfflineUuidMerge.takePoints(merged));
+		assertEquals(java.util.Set.of("VoteStreak_Points"), merged.keySet());
+	}
+
+	@Test
 	void theHigherStreakStaysAndTheRowWithTheLatestVoteDecidesTheRest() {
 		Map<String, Object> merged = merged(List.of(
 				row("LastVotes", "First//100%line%Later//300", "DayVoteStreak", 5, "BestDayVoteStreak", 9,

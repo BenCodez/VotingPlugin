@@ -2893,23 +2893,30 @@ public class VotingPluginUser extends com.bencodez.advancedcore.api.user.Advance
 	 * @param value the number of points
 	 */
 	public void setPoints(int value) {
-		setPoints(getPointsPath(), value);
-	}
-
-	/**
-	 * Sets the points of one column, for a repair that also has to write the
-	 * balances of other servers with PerServerPoints.
-	 * @param pointsColumn the column, see {@link #getPointsPath()}
-	 * @param value the number of points
-	 */
-	public void setPoints(String pointsColumn, int value) {
 		SharedMysqlPointMutator sharedPoints = new SharedMysqlPointMutator(plugin);
 		if (sharedPoints.usesMysqlPointMutations()) {
-			if (!sharedPoints.set(this, value, deferMysqlPointMutation(), pointsColumn)) {
+			if (!sharedPoints.set(this, value, deferMysqlPointMutation())) {
 				throw new IllegalStateException("Point mutation storage worker is unavailable");
 			}
 		} else {
+			getUserData().setInt(getPointsPath(), value, false);
+		}
+	}
+
+	/**
+	 * Writes the points of one column and returns only when the storage has them. For a repair that
+	 * deletes the source afterwards and also has the balances of other servers with PerServerPoints.
+	 * Call it where waiting for the storage is allowed.
+	 * @param pointsColumn the column, see {@link #getPointsPath()}
+	 * @param value the number of points
+	 * @throws IllegalStateException when the points were not stored
+	 */
+	public void setPointsConfirmed(String pointsColumn, int value) {
+		SharedMysqlPointMutator sharedPoints = new SharedMysqlPointMutator(plugin);
+		if (!sharedPoints.usesMysqlPointMutations()) {
 			getUserData().setInt(pointsColumn, value, false);
+		} else if (!sharedPoints.setCommittedInColumn(this, value, pointsColumn)) {
+			throw new IllegalStateException("The points of " + getUUID() + " were not stored");
 		}
 	}
 
