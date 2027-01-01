@@ -423,6 +423,24 @@ class SharedVoteProcessorTest {
         verify(ops, never()).cache(user);
     }
 
+    @TestFactory
+    Stream<DynamicTest> offlineLimitCountsExistingVotesBeforeAppending() {
+        record Boundary(int limit, int existing, boolean cached) { }
+        return Stream.of(new Boundary(2, 1, true), new Boundary(2, 2, false), new Boundary(0, 0, false))
+                .map(test -> DynamicTest.dynamicTest(test.toString(), () -> {
+                    var ops = accepted();
+                    when(ops.offlineVotesLimitEnabled()).thenReturn(true);
+                    when(ops.offlineVotesLimitAmount()).thenReturn(test.limit());
+                    when(ops.offlineVotes(user, site)).thenReturn(test.existing());
+
+                    SharedVoteProcessor.process(ops);
+
+                    verify(ops, times(test.cached() ? 1 : 0)).addOfflineVote(user, "ExampleKey");
+                    verify(ops).postVote(eq(site), eq(user), eq("Ben"), anyLong(), any(UUID.class), eq(test.cached()));
+                    verify(ops).addPoints(user);
+                }));
+    }
+
     @Test
     void offlineQueueLimitPreservesUncachedPostEvent() {
         var ops = accepted();
