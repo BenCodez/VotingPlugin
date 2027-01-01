@@ -227,7 +227,7 @@ public final class SharedVoteProcessor {
             ops.playerVote(user, site, online, ops.forceProxyRouting());
             if (ops.voteNumber() == 1) ops.sendVoteEffects(user, online);
             if (ops.closeInventoryOnVote()) ops.closeInventory(user);
-        } else if (!ops.offlineVotesLimitEnabled() || ops.offlineVotes(user, site) <= ops.offlineVotesLimitAmount()) {
+        } else if (!ops.offlineVotesLimitEnabled() || ops.offlineVotes(user, site) < ops.offlineVotesLimitAmount()) {
             ops.addOfflineVote(user, ops.siteKey(site));
             cached = true;
             ops.debug("Offline vote set for " + playerName + " (" + ops.userId(user) + ") on " + ops.siteKey(site));
