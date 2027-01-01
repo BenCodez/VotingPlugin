@@ -1,6 +1,7 @@
 package com.bencodez.votingplugin.tests.user;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.HashMap;
 import java.util.List;
@@ -67,13 +68,36 @@ class OfflineUuidMergeTest {
 	}
 
 	@Test
-	void otherColumnsOfAServerNamedLikePointsAreNoBalance() {
-		assertEquals(Map.of("LastVotes", "First//400", "OfflineRewardssurvival_points", "a%line%b", "survival_points_Points", 3,
-				"CoolDownCheck_survival_points", "true", "AllSitesLast_survival_points", 365), merged(List.of(
-				row("LastVotes", "First//400", "OfflineRewardssurvival_points", "a", "survival_points_Points", 1,
-						"CoolDownCheck_survival_points", "true", "AllSitesLast_survival_points", 365),
-				row("OfflineRewardssurvival_points", "b", "survival_points_Points", 2, "CoolDownCheck_survival_points", "false",
-						"AllSitesLast_survival_points", 360))));
+	void whatAServerNamedLikePointsIsOwedIsNoBalance() {
+		assertEquals(Map.of("LastVotes", "First//400", "OfflineRewardssurvival_Points", "a%line%b", "survival_Points_Points", 3,
+				"CoolDownCheck_survival_Points", "true"), merged(List.of(
+				row("LastVotes", "First//400", "OfflineRewardssurvival_Points", "a", "survival_Points_Points", 1,
+						"CoolDownCheck_survival_Points", "true"),
+				row("OfflineRewardssurvival_Points", "b", "survival_Points_Points", 2, "CoolDownCheck_survival_Points", "false"))));
+	}
+
+	@Test
+	void theBalanceOfAServerNamedLikeAnotherColumnIsAdded() {
+		for (String server : List.of("OfflineRewardsa", "CoolDownCheck_a", "votestreak_lobby", "VoteStreakGroup_a",
+				"VoteShopLimitLobby", "lobby_points")) {
+			assertEquals(Map.of("LastVotes", "First//400", server + "_Points", 105), merged(List.of(
+					row("LastVotes", "First//400", server + "_Points", 100), row(server + "_Points", 5))), server);
+		}
+	}
+
+	@Test
+	void aColumnThatCanBeABalanceOrADayIsNotGuessed() {
+		assertEquals(Map.of("LastVotes", "First//400", "AllSitesLast_a_Points", 100), merged(List.of(
+				row("LastVotes", "First//400", "AllSitesLast_a_Points", 0), row("AllSitesLast_a_Points", 100))));
+		for (String column : List.of("AllSitesLast_a_Points", "AlmostAllSitesLast_a_Points")) {
+			assertThrows(IllegalStateException.class, () -> merged(List.of(row(column, 100), row(column, 5))), column);
+		}
+	}
+
+	@Test
+	void purchasesOfALimitedItemAreAdded() {
+		assertEquals(Map.of("VoteShopLimitdiamond", 3), merged(List.of(
+				row("VoteShopLimitdiamond", 1), row("VoteShopLimitdiamond", 2))));
 	}
 
 	@Test

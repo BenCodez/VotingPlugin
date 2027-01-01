@@ -39,10 +39,6 @@ final class OfflineUuidMerge {
 	private static final Set<String> EITHER = lower("NameMCLikeRewardClaimed", "NameMCLikeRewardPending",
 			"TopVoterIgnore");
 
-	/** Columns that end with the name of a server, streak or shop item, which can itself end with "_points". */
-	private static final Set<String> OTHER_NAMED = lower("OfflineRewards", "CoolDownCheck_", "VoteStreak_",
-			"VoteStreakGroup_", "VoteShopLimit", "AllSitesLast_", "AlmostAllSitesLast_");
-
 	private OfflineUuidMerge() {
 	}
 
@@ -74,22 +70,46 @@ final class OfflineUuidMerge {
 				}
 			}
 			if (!values.isEmpty()) {
-				merged.put(name.getValue(), combine(name.getKey(), values));
+				merged.put(name.getValue(), combine(name.getValue(), values));
 			}
 		}
 		return merged;
 	}
 
-	private static boolean isPoints(String name) {
-		return name.equals("points") || name.endsWith("_points") && OTHER_NAMED.stream().noneMatch(name::startsWith);
+	/**
+	 * With PerServerPoints the column is {@code <server>_Points}, see {@link VotingPluginUser#getPointsPath()}. Servers,
+	 * streaks and shop items can have any name, so owed rewards, streaks and cooldowns can end like this too. Those are
+	 * no numbers.
+	 */
+	private static boolean isPoints(String column, List<DataValue> values) {
+		return column.equalsIgnoreCase("Points")
+				|| column.endsWith("_Points") && values.stream().allMatch(DataValue::isInt);
 	}
 
-	private static DataValue combine(String name, List<DataValue> values) {
+	/**
+	 * AllSitesLast_a_Points is the balance of a server "AllSitesLast_a", or the day of a server "a_Points". Only one of
+	 * them may be added, so two different values cannot be merged.
+	 */
+	private static void requireClear(String column, String name, List<DataValue> values) {
+		if ((name.startsWith("allsiteslast_") || name.startsWith("almostallsiteslast_"))
+				&& values.stream().filter(value -> number(value) != 0).count() > 1) {
+			throw new IllegalStateException("the column " + column
+					+ " can be a balance or a day, because of the name of a server. Nothing was changed");
+		}
+	}
+
+	private static DataValue combine(String column, List<DataValue> values) {
+		String name = column.toLowerCase(Locale.ROOT);
 		DataValue latest = values.get(0);
 		if (values.size() == 1) {
 			return latest;
 		}
-		if (ADDED.contains(name) || isPoints(name) || name.startsWith("monthtotal-")) {
+		boolean points = isPoints(column, values);
+		if (points) {
+			requireClear(column, name, values);
+		}
+		// VoteShopLimit<item> counts what the player has bought of a limited item.
+		if (points || ADDED.contains(name) || name.startsWith("monthtotal-") || name.startsWith("voteshoplimit")) {
 			long sum = 0;
 			for (DataValue value : values) {
 				sum += number(value);
