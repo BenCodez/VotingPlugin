@@ -1,10 +1,13 @@
 package com.bencodez.votingplugin.backendproxy.transport;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
@@ -18,8 +21,9 @@ import com.bencodez.simpleapi.servercomm.http.HttpBackendTransportConnector;
 import com.bencodez.simpleapi.servercomm.http.HttpClientCredentialStore;
 import com.bencodez.simpleapi.servercomm.http.HttpConnectionCode;
 import com.bencodez.simpleapi.servercomm.http.HttpEnvelopeWireCodec;
+import com.bencodez.simpleapi.servercomm.http.HttpInboundRecovery;
+import com.bencodez.simpleapi.servercomm.http.HttpInboundRecovery.Resolution;
 import com.bencodez.simpleapi.servercomm.http.HttpTlsIdentity;
-import com.bencodez.simpleapi.servercomm.http.VotingPluginReceiptRecovery;
 import com.bencodez.votingplugin.VotingPluginMain;
 import com.bencodez.votingplugin.backendproxy.cache.ProcessedVoteCache;
 import com.bencodez.votingplugin.proxy.VotingPluginWire;
@@ -118,6 +122,29 @@ public final class HttpBackendProxyTransport implements BackendProxyTransport {
 		String connectionCode = plugin.getBungeeSettings().getHttpConnectionCode();
 		start(directory, serverId, connectionCode, messageHandler, null, retryInitialization, false,
 				retryInitialization);
+	}
+
+	/** Reconcile interrupted callbacks before the HTTP connector takes ownership of the journal. */
+	private static void recoverReceipts(Path directory, String server, ProcessedVoteCache receipts) throws IOException {
+		HttpInboundRecovery.recover(directory, running -> {
+			var decisions = new HashMap<String, Resolution>();
+			var channels = List.of(VotingPluginWire.SUB_VOTE, VotingPluginWire.SUB_VOTE_ONLINE,
+					VotingPluginWire.SUB_VOTE_DELAY_REJECTED);
+			for (var vote : receipts.receiptReleaseEvidence()) {
+				for (String channel : channels) {
+					// Releases can safely repeat the tombstone write and application acknowledgment.
+					String release = VotingPluginWire.reliableHttpDeliveryId("release", server, vote, channel);
+					if (running.contains(release)) decisions.put(release, Resolution.REDELIVER);
+
+					// Only a durable receipt proves that the vote was already counted.
+					String counted = VotingPluginWire.reliableHttpDeliveryId("vote", server, vote, channel);
+					if (running.contains(counted) && receipts.hasDurableReceipt(vote)) {
+						decisions.put(counted, Resolution.COMPLETED);
+					}
+				}
+			}
+			return decisions;
+		});
 	}
 
 	private void start(Path directory, String serverId, String connectionCode,
@@ -348,7 +375,7 @@ public final class HttpBackendProxyTransport implements BackendProxyTransport {
 				throw new IllegalStateException("Persisted HTTP identity belongs to a different backend Server name");
 			// The previous connector has drained and the enrolled identity matches.
 			// Repair before the new connector loads and exclusively owns the journal.
-			if (receipts != null) VotingPluginReceiptRecovery.recover(directory, serverId, receipts);
+			if (receipts != null) recoverReceipts(directory, serverId, receipts);
 			replacement = new HttpBackendTransportConnector(directory, envelope -> {
 				dispatchAfterPublication(messageHandler, envelope);
 			}, wireCodec);

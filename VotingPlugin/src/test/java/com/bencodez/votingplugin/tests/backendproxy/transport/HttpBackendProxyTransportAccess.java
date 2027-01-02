@@ -12,11 +12,17 @@ import com.bencodez.simpleapi.servercomm.global.GlobalMessageHandler;
 import com.bencodez.simpleapi.servercomm.http.HttpBackendTransportConnector;
 import com.bencodez.simpleapi.servercomm.http.HttpConnectionCode;
 import com.bencodez.votingplugin.VotingPluginMain;
+import com.bencodez.votingplugin.backendproxy.cache.ProcessedVoteCache;
 import com.bencodez.votingplugin.proxy.security.TransportEnvelopeEncryption;
 
 /** Typed test-only access to package-private HttpBackendProxyTransport seams. */
 @SuppressWarnings({"unchecked", "rawtypes"})
 public final class HttpBackendProxyTransportAccess {
+    static void recoverReceipts(Path directory, String server, ProcessedVoteCache receipts) throws java.io.IOException {
+        ReflectiveAccess.call(HttpBackendProxyTransport.class.getName(), null, "recoverReceipts",
+                new String[]{"Path", "String", "ProcessedVoteCache"}, new Object[]{directory, server, receipts});
+    }
+
     public static void validate(HttpBackendProxyTransport target) { ReflectiveAccess.call("com.bencodez.votingplugin.backendproxy.transport.HttpBackendProxyTransport", target, "validate", new String[]{}, new Object[]{}); }
     public static void validate(HttpBackendProxyTransport target, long deadlineNanos) { ReflectiveAccess.call("com.bencodez.votingplugin.backendproxy.transport.HttpBackendProxyTransport", target, "validate", new String[]{"long"}, new Object[]{deadlineNanos}); }
     public static void activateRestoredHandoffDrain(HttpBackendProxyTransport target, int managerMessages) { ReflectiveAccess.call("com.bencodez.votingplugin.backendproxy.transport.HttpBackendProxyTransport", target, "activateRestoredHandoffDrain", new String[]{"int"}, new Object[]{managerMessages}); }

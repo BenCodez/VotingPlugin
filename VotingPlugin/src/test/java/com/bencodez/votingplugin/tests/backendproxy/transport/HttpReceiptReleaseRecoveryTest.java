@@ -23,7 +23,6 @@ import com.bencodez.simpleapi.servercomm.http.HttpBackendTransportConnector;
 import com.bencodez.simpleapi.servercomm.http.HttpEnrollmentAuthority;
 import com.bencodez.simpleapi.servercomm.http.HttpProxyTransportServer;
 import com.bencodez.simpleapi.servercomm.http.HttpTlsIdentity;
-import com.bencodez.simpleapi.servercomm.http.VotingPluginReceiptRecovery;
 import com.bencodez.votingplugin.VotingPluginMain;
 import com.bencodez.votingplugin.backendproxy.BackendProxyHandler;
 import com.bencodez.votingplugin.backendproxy.cache.ProcessedVoteCache;
@@ -57,7 +56,7 @@ class HttpReceiptReleaseRecoveryTest {
 		for (String key : List.of(release, rejected, ordinary)) {
 			Files.writeString(journal.resolve(key + ".running"), key);
 		}
-		VotingPluginReceiptRecovery.recover(root, "Alpha", cache);
+		HttpBackendProxyTransportAccess.recoverReceipts(root, "Alpha", cache);
 		assertFalse(Files.exists(journal.resolve(release + ".running")));
 		assertFalse(Files.exists(journal.resolve(rejected + ".running")));
 		assertTrue(Files.exists(journal.resolve(ordinary + ".running")));
@@ -77,7 +76,7 @@ class HttpReceiptReleaseRecoveryTest {
 		String key = id("release", "alpha", vote, "Vote");
 		var marker = journal.resolve(key + ".running");
 		Files.writeString(marker, key);
-		VotingPluginReceiptRecovery.recover(root, "alpha", cache);
+		HttpBackendProxyTransportAccess.recoverReceipts(root, "alpha", cache);
 		assertTrue(Files.exists(marker));
 		assertTrue(cache.complete(vote));
 		String reserved = id("release", "alpha", vote, "VoteOnline");
@@ -85,11 +84,11 @@ class HttpReceiptReleaseRecoveryTest {
 		Files.writeString(journal.resolve(reserved + ".reserved"), reserved);
 		Files.writeString(journal.resolve(completed + ".completed"), completed);
 		Files.writeString(marker, "invalid");
-		assertThrows(java.io.IOException.class, () -> VotingPluginReceiptRecovery.recover(root, "alpha", cache));
+		assertThrows(java.io.IOException.class, () -> HttpBackendProxyTransportAccess.recoverReceipts(root, "alpha", cache));
 		assertTrue(Files.exists(marker));
 		Files.writeString(marker, key);
-		VotingPluginReceiptRecovery.recover(root, "alpha", cache);
-		VotingPluginReceiptRecovery.recover(root, "alpha", cache);
+		HttpBackendProxyTransportAccess.recoverReceipts(root, "alpha", cache);
+		HttpBackendProxyTransportAccess.recoverReceipts(root, "alpha", cache);
 		assertFalse(Files.exists(marker));
 		assertTrue(Files.exists(journal.resolve(reserved + ".reserved")));
 		assertTrue(Files.exists(journal.resolve(completed + ".completed")));
@@ -134,7 +133,7 @@ class HttpReceiptReleaseRecoveryTest {
 		var journal = credentials.resolve("http-transport-inbound-deliveries");
 		for (String key : counted) assertTrue(Files.exists(journal.resolve(key + ".running")));
 
-		VotingPluginReceiptRecovery.recover(credentials, "Alpha", new ProcessedVoteCache(receiptFile));
+		HttpBackendProxyTransportAccess.recoverReceipts(credentials, "Alpha", new ProcessedVoteCache(receiptFile));
 
 		var acknowledged = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
 		var acknowledgements = new CountDownLatch(counted.size());
